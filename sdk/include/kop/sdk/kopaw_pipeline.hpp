@@ -61,7 +61,8 @@ public:
                                           std::string* error);
 
     bool start(std::string* error);
-    // 请求停止并等待节点线程退出；返回状态（KOPAW_STATE_STOPPING/FINISHED）
+    // 同步请求停止并等待节点线程退出；返回状态（KOPAW_STATE_STOPPING/FINISHED）。
+    // timeout_ms 为兼容保留参数，目前不限制等待时间；节点必须响应停止信号。
     int stop(uint32_t timeout_ms = 2000);
     // 阻塞等待 FINISHED / ERROR；timeout 到期返回当前状态
     // （主动停止请调用 stop()，完成后状态为 STOPPING）

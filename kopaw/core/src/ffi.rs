@@ -508,13 +508,14 @@ pub unsafe extern "C" fn kopaw_graph_start(g: *mut KopawGraph) -> i32 {
     core.start()
 }
 
-/// 请求停止并等待全部节点线程退出。幂等。
+/// 请求停止并同步等待全部节点线程退出。幂等。
+/// `timeout_ms` 为 ABI 兼容参数，目前不限制等待时间；节点必须响应停止信号。
 #[no_mangle]
 pub unsafe extern "C" fn kopaw_graph_stop(g: *mut KopawGraph, timeout_ms: u32) -> i32 {
     if g.is_null() {
         return KOPAW_E_INVALID;
     }
-    let _ = timeout_ms; // MVP：节点必须响应停止标志，不做超时强杀
+    let _ = timeout_ms; // ABI compatibility; stopping cannot safely kill a node callback.
     let core = &*(g as *const crate::graph::GraphCore);
     if core.is_destroyed() {
         return KOPAW_OK;
