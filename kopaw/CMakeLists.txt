@@ -159,6 +159,22 @@ target_link_libraries(kopaw-transcode PRIVATE kop-common PkgConfig::FFMPEG pthre
 # Focused ABI and lavfi tests. They run without a sound device or display.
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
+    add_executable(kopaw-ffmpeg-capability-test
+        tests/ffmpeg_capability_test.cpp
+        modules/ffmpeg/color_metadata.cpp
+        modules/ffmpeg/hwaccel.cpp)
+    target_include_directories(kopaw-ffmpeg-capability-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/modules
+        ${CMAKE_CURRENT_SOURCE_DIR}/modules/ffmpeg
+        ${CMAKE_CURRENT_SOURCE_DIR}/abi/include
+        ${CMAKE_SOURCE_DIR}/common/include)
+    target_compile_definitions(kopaw-ffmpeg-capability-test PRIVATE
+        __STDC_CONSTANT_MACROS __STDC_LIMIT_MACROS)
+    target_link_libraries(kopaw-ffmpeg-capability-test PRIVATE
+        kop-common PkgConfig::FFMPEG)
+    add_test(NAME kopaw-ffmpeg-capability
+        COMMAND kopaw-ffmpeg-capability-test)
+
     if(KOPAW_BUILD_VULKAN)
         add_executable(kopaw-vk-ycbcr-test
             tests/vk_ycbcr_test.cpp

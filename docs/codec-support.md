@@ -18,7 +18,7 @@ KOPAW 的视频解码节点按 `AVCodecID` 打开 FFmpeg 原生 decoder，因此
 
 VAAPI 原生输出目前只接受单对象、双平面的 NV12/P010 DMA-BUF，并由 Vulkan YCbCr 导入。VAAPI 驱动导出多对象布局、modifier、平面步长、色彩元数据或 Vulkan 外部内存能力不匹配时，播放器关闭后续原生输出并继续使用 CPU RGBA 路径。该降级不影响 VAAPI/CUDA 硬件解码本身。
 
-CUDA/CUVID 解码路径可用：KOPAW 会按具体 codec 检查 FFmpeg 的 CUDA 配置，创建 CUDA device，并接收 CUDA 硬件帧后拉回系统内存，再由 swscale 转换。该路径支持 AVC/H.264、HEVC/H.265，并在 FFmpeg/驱动提供对应配置时支持 AV1、VP9。CUDA-EGL/DMA-BUF 原生导出尚未宣称支持，因此 CUDA 解码当前使用系统内存输出；不能把 CUDA 硬解能力等同于 Vulkan YCbCr 零拷贝能力。实际可用性仍取决于 NVIDIA 驱动、GPU 解码能力和 FFmpeg 构建。
+CUDA/CUVID 解码路径可用：KOPAW 会按具体 codec 检查 FFmpeg 的 CUDA 配置，创建 CUDA device，并接收 CUDA 硬件帧后拉回系统内存，再由 swscale 转换。该路径支持 AVC/H.264、HEVC/H.265，并在 FFmpeg/驱动提供对应配置时支持 AV1、VP9。CUDA-EGL/DMA-BUF 原生导出尚未宣称支持，因此 CUDA 解码当前使用系统内存输出；不能把 CUDA 硬解能力等同于 Vulkan YCbCr 零拷贝能力。实际可用性仍取决于 NVIDIA 驱动、GPU 解码能力和 FFmpeg 构建。已在外部 NVIDIA RTX 5060 环境实测确认 CUDA/CUVID 解码路径可用；仓库内仍保留按 codec/profile 的运行时探测和软件回退。
 
 ## 编码
 
