@@ -975,13 +975,16 @@ impl GraphCore {
                         unsafe { release_frame(r) };
                     }
                     unsafe { self.report_error(&exec.name, rc) };
-                    let mut st = lock(&exec.mx);
-                    for r in st.drain(..) {
+                    let queued = {
+                        let mut st = lock(&exec.mx);
+                        exec.stopped.store(true, Ordering::Release);
+                        exec.has_worker.store(false, Ordering::Release);
+                        st.drain(..).collect::<Vec<_>>()
+                    };
+                    exec.cv.notify_all();
+                    for r in queued {
                         unsafe { release_frame(r) };
                     }
-                    exec.stopped.store(true, Ordering::Release);
-                    exec.has_worker.store(false, Ordering::Release);
-                    exec.cv.notify_all();
                     return;
                 }
             }
