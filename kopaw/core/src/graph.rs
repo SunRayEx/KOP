@@ -849,57 +849,60 @@ impl GraphCore {
         // Admission covers both queue insertion and drain-task submission. The
         // final stop-time drain takes the same lock, so it cannot race a
         // producer that has passed the state check but has not inserted yet.
-        let _submit = lock(&exec.submit_lock);
-        let mut st = lock(&exec.mx);
-        loop {
-            if exec.stopped.load(Ordering::Acquire)
-                || (self.state.load(Ordering::Acquire) as i32) >= ffi::KOPAW_STATE_STOPPING
-            {
-                exec.stopped.store(true, Ordering::Release);
-                drop(st);
-                unsafe { release_frame(frame) };
-                exec.cv.notify_all();
-                return ffi::KOPAW_E_STOPPED;
-            }
-            if st.len() < exec.cap {
-                st.push_back(frame);
-                break;
-            }
-            let (s2, _t) = exec
-                .cv
-                .wait_timeout(st, Duration::from_millis(5))
-                .unwrap_or_else(|p| p.into_inner());
-            st = s2;
-        }
-        drop(st);
-        // 认领并提交 drain 任务
-        if !exec.has_worker.swap(true, Ordering::AcqRel) {
-            let sched = lock(&self.sched).clone();
-            let accepted = if let Some(s) = sched {
-                let this = GraphRef(self);
-                let e = exec.clone();
-                s.submit(Box::new(move || this.drain_job(&e)))
-            } else {
-                false
-            };
-            if !accepted {
-                // The frame is already owned by exec.mx. Close admission and
-                // release the whole body here; stop() will not double-release
-                // it because it takes submit_lock before draining.
-                exec.stopped.store(true, Ordering::Release);
-                exec.has_worker.store(false, Ordering::Release);
-                let frames = {
-                    let mut st = lock(&exec.mx);
-                    st.drain(..).collect::<Vec<_>>()
-                };
-                exec.cv.notify_all();
-                for f in frames {
-                    unsafe { release_frame(f) };
+        let (result, frames) = {
+            let _submit = lock(&exec.submit_lock);
+            let mut st = lock(&exec.mx);
+            let inserted = loop {
+                if exec.stopped.load(Ordering::Acquire)
+                    || (self.state.load(Ordering::Acquire) as i32) >= ffi::KOPAW_STATE_STOPPING
+                {
+                    exec.stopped.store(true, Ordering::Release);
+                    break false;
                 }
-                return ffi::KOPAW_E_STOPPED;
+                if st.len() < exec.cap {
+                    st.push_back(frame);
+                    break true;
+                }
+                let (s2, _t) = exec
+                    .cv
+                    .wait_timeout(st, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner());
+                st = s2;
+            };
+            if !inserted {
+                drop(st);
+                (ffi::KOPAW_E_STOPPED, vec![frame])
+            } else {
+                drop(st);
+                if !exec.has_worker.swap(true, Ordering::AcqRel) {
+                    let sched = lock(&self.sched).clone();
+                    let accepted = if let Some(s) = sched {
+                        let this = GraphRef(self);
+                        let e = exec.clone();
+                        s.submit(Box::new(move || this.drain_job(&e)))
+                    } else {
+                        false
+                    };
+                    if !accepted {
+                        exec.stopped.store(true, Ordering::Release);
+                        exec.has_worker.store(false, Ordering::Release);
+                        let mut st = lock(&exec.mx);
+                        (ffi::KOPAW_E_STOPPED, st.drain(..).collect::<Vec<_>>())
+                    } else {
+                        (ffi::KOPAW_OK, Vec::new())
+                    }
+                } else {
+                    (ffi::KOPAW_OK, Vec::new())
+                }
+            }
+        };
+        if result != ffi::KOPAW_OK {
+            exec.cv.notify_all();
+            for f in frames {
+                unsafe { release_frame(f) };
             }
         }
-        ffi::KOPAW_OK
+        result
     }
 
     /// 自驱动节点按端口拉取：从指定输入端口队列取一帧，所有权转移给调用方。
