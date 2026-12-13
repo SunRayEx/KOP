@@ -61,6 +61,8 @@ pub(crate) struct QueueStats {
     pub enqueued: AtomicU64,
     pub dequeued: AtomicU64,
     pub max_occ: AtomicU64,
+    pub wait_ns: AtomicU64,
+    pub assists: AtomicU64,
 }
 
 pub(crate) struct FrameQueue {
@@ -111,7 +113,13 @@ impl FrameQueue {
                     self.note_enqueue();
                     return SendResult::Ok;
                 }
-                Err(TrySendError::Full(_)) => thread::sleep(Duration::from_millis(1)),
+                Err(TrySendError::Full(_)) => {
+                    let start = std::time::Instant::now();
+                    thread::sleep(Duration::from_millis(1));
+                    self.stats
+                        .wait_ns
+                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 Err(TrySendError::Disconnected(_)) => {
                     unsafe { release_frame(frame) };
                     return SendResult::Stopped;
