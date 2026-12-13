@@ -153,7 +153,8 @@ pub(crate) struct NodeExec {
     stat: Arc<NodeStat>,
     mx: Mutex<ExecQueue>,
     cv: Condvar,
-    cap: usize,
+    // Pool delivery bypasses the channel but shares its capacity and counters.
+    link: Arc<FrameQueue>,
     /// 停止后不再接收
     stopped: AtomicBool,
 }
@@ -162,6 +163,17 @@ pub(crate) struct NodeExec {
 // 其余字段为原子量/锁保护队列。Arc<NodeExec> 随任务跨线程移动是安全的。
 unsafe impl Send for NodeExec {}
 unsafe impl Sync for NodeExec {}
+
+impl NodeExec {
+    /// Count accepted frames once, whether dispatched or discarded during teardown.
+    fn take_pending(&self, st: &mut ExecQueue) -> VecDeque<*mut KopawFrame> {
+        self.link
+            .stats
+            .dequeued
+            .fetch_add(st.frames.len() as u64, Ordering::Relaxed);
+        std::mem::take(&mut st.frames)
+    }
+}
 
 struct Link {
     src_node: u32,
@@ -381,7 +393,7 @@ impl GraphCore {
                             stat: n.stat.clone(),
                             mx: Mutex::new(ExecQueue::default()),
                             cv: Condvar::new(),
-                            cap: g.links[lid].queue.capacity(),
+                            link: g.links[lid].queue.clone(),
                             stopped: AtomicBool::new(false),
                         }));
                         continue;
@@ -667,7 +679,7 @@ impl GraphCore {
         for e in execs {
             let frames = {
                 let mut st = lock(&e.mx);
-                std::mem::take(&mut st.frames)
+                e.take_pending(&mut st)
             };
             for f in frames {
                 unsafe { release_frame(f) };
@@ -810,6 +822,7 @@ impl GraphCore {
 
     /// 池模式：向执行体推帧（有界 + 条件变量背压），并唤醒 drain 任务。
     fn exec_push(&self, exec: &Arc<NodeExec>, frame: *mut KopawFrame) -> i32 {
+        let stats = &exec.link.stats;
         let mut st = lock(&exec.mx);
         loop {
             if exec.stopped.load(Ordering::Acquire) || self.state() >= ffi::KOPAW_STATE_STOPPING {
@@ -817,7 +830,7 @@ impl GraphCore {
                 unsafe { release_frame(frame) };
                 return ffi::KOPAW_E_STOPPED;
             }
-            if st.frames.len() < exec.cap {
+            if st.frames.len() < exec.link.capacity() {
                 break;
             }
             // A worker waiting for space can be the only thread able to run
@@ -830,18 +843,28 @@ impl GraphCore {
                     .is_some_and(|s| s.is_worker_thread(std::thread::current().id()))
             {
                 st.running = true;
+                stats.assists.fetch_add(1, Ordering::Relaxed);
                 drop(st);
                 self.drain_claimed(exec);
                 st = lock(&exec.mx);
             } else {
+                let start = Instant::now();
                 (st, _) = exec
                     .cv
                     .wait_timeout(st, Duration::from_millis(5))
                     .unwrap_or_else(|p| p.into_inner());
+                stats
+                    .wait_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
         st.frames.push_back(frame);
         if st.running || st.scheduled || self.schedule_drain(exec, &mut st) {
+            // Admission has succeeded and no consumer can remove the frame yet.
+            stats.enqueued.fetch_add(1, Ordering::Relaxed);
+            stats
+                .max_occ
+                .fetch_max(st.frames.len() as u64, Ordering::Relaxed);
             return ffi::KOPAW_OK;
         }
         exec.stopped.store(true, Ordering::Release);
@@ -918,14 +941,14 @@ impl GraphCore {
     fn drain_claimed(&self, exec: &Arc<NodeExec>) {
         let _engine = EngineThreadGuard::enter();
         loop {
-            let batch: Vec<*mut KopawFrame> = {
+            let mut batch = {
                 let mut st = lock(&exec.mx);
-                st.frames.drain(..).collect()
+                exec.take_pending(&mut st)
             };
             // Draining frees all queue capacity at once. Wake producers here
             // rather than making them wait for the periodic timeout.
             exec.cv.notify_all();
-            for (index, f) in batch.iter().copied().enumerate() {
+            while let Some(f) = batch.pop_front() {
                 if (self.state.load(Ordering::Acquire) as i32) >= ffi::KOPAW_STATE_STOPPING {
                     unsafe { release_frame(f) };
                     continue;
@@ -943,7 +966,7 @@ impl GraphCore {
                     // 节点未接管帧；释放当前批次剩余帧和队列残余，
                     // 然后停用该执行体。
                     unsafe { release_frame(f) };
-                    for r in batch[index + 1..].iter().copied() {
+                    for r in batch {
                         unsafe { release_frame(r) };
                     }
                     unsafe { self.report_error(&exec.name, rc) };
@@ -951,7 +974,7 @@ impl GraphCore {
                         let mut st = lock(&exec.mx);
                         exec.stopped.store(true, Ordering::Release);
                         st.running = false;
-                        std::mem::take(&mut st.frames)
+                        exec.take_pending(&mut st)
                     };
                     exec.cv.notify_all();
                     for r in queued {
@@ -1082,7 +1105,7 @@ impl GraphCore {
             use std::fmt::Write as _;
             let _ = write!(
                 s,
-                "{{\"id\":{},\"from\":\"{}.{}\",\"to\":\"{}\",\"enqueued\":{},\"dequeued\":{},\"max_occ\":{},\"cap\":{}}}",
+                "{{\"id\":{},\"from\":\"{}.{}\",\"to\":\"{}\",\"enqueued\":{},\"dequeued\":{},\"max_occ\":{},\"cap\":{},\"wait_us\":{},\"assists\":{}}}",
                 lid,
                 from,
                 l.src_port,
@@ -1091,6 +1114,8 @@ impl GraphCore {
                 l.queue.stats.dequeued.load(Ordering::Relaxed),
                 l.queue.stats.max_occ.load(Ordering::Relaxed),
                 l.queue.capacity(),
+                l.queue.stats.wait_ns.load(Ordering::Relaxed) / 1000,
+                l.queue.stats.assists.load(Ordering::Relaxed),
             );
         }
         use std::fmt::Write as _;
@@ -2007,10 +2032,20 @@ mod tests {
             assert_eq!(g.connect(o, n_sink, 0, 1), KOPAW_OK);
             assert_eq!(g.start(), KOPAW_OK);
 
-            std::thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let link = lock(&g.inner).links.values().next().unwrap().queue.clone();
+            while link.stats.wait_ns.load(Ordering::Relaxed) < 1000 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(g.stop(), KOPAW_OK);
             assert_eq!(g.state(), KOPAW_STATE_STOPPING);
             g.shutdown();
+            let json = g.stats_json();
+            assert!(
+                json.contains("\"wait_us\":") && !json.contains("\"wait_us\":0,"),
+                "{json}"
+            );
+            assert!(json.contains("\"assists\":0}"), "{json}");
             assert_eq!(leak.load(Ordering::SeqCst), 0, "frames leaked on stop");
             let _ = Box::from_raw(src);
         }
@@ -2439,6 +2474,34 @@ mod tests {
             };
             assert_eq!(state, expected_state, "workers={workers}");
             assert_eq!(sink.next.load(Ordering::SeqCst), count);
+            let json = g.stats_json();
+            if matches!(end, End::Eos) {
+                for (n, links) in [(17, 1), (129, 3)] {
+                    let pattern =
+                        format!("\"enqueued\":{n},\"dequeued\":{n},\"max_occ\":1,\"cap\":1");
+                    assert_eq!(json.matches(&pattern).count(), links, "{json}");
+                }
+            }
+            let inner = lock(&g.inner);
+            if workers == 1 {
+                assert!(
+                    inner.links.values().any(|link| link
+                        .queue
+                        .stats
+                        .assists
+                        .load(Ordering::Relaxed)
+                        > 0),
+                    "{json}"
+                );
+            }
+            for link in inner.links.values() {
+                let stats = &link.queue.stats;
+                assert_eq!(
+                    stats.enqueued.load(Ordering::Relaxed),
+                    stats.dequeued.load(Ordering::Relaxed),
+                    "{json}"
+                );
+            }
         }
     }
 
