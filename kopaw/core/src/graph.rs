@@ -136,6 +136,14 @@ struct NodeSlot {
     stat: Arc<NodeStat>,
 }
 
+/// 队列、调度器票据和回调执行权在同一把锁下交接。协助消费时，两者可同时存在。
+#[derive(Default)]
+struct ExecQueue {
+    frames: VecDeque<*mut KopawFrame>,
+    scheduled: bool,
+    running: bool,
+}
+
 /// 池调度模式下响应式节点的执行体：有界待处理队列 + 串行认领。
 pub(crate) struct NodeExec {
     node_id: u32,
@@ -143,15 +151,9 @@ pub(crate) struct NodeExec {
     user: *mut c_void,
     vt: KopawNodeVTable,
     stat: Arc<NodeStat>,
-    mx: Mutex<VecDeque<*mut KopawFrame>>,
+    mx: Mutex<ExecQueue>,
     cv: Condvar,
-    /// Serializes queue admission with the stop-time final drain. It is kept
-    /// separate from `mx`: a worker must be able to drain while a producer is
-    /// waiting for capacity, otherwise shutdown can deadlock.
-    submit_lock: Mutex<()>,
     cap: usize,
-    /// 是否已有 drain 任务在执行（单节点串行化）
-    has_worker: AtomicBool,
     /// 停止后不再接收
     stopped: AtomicBool,
 }
@@ -377,11 +379,9 @@ impl GraphCore {
                             user: n.user,
                             vt: n.vt,
                             stat: n.stat.clone(),
-                            mx: Mutex::new(VecDeque::new()),
+                            mx: Mutex::new(ExecQueue::default()),
                             cv: Condvar::new(),
-                            submit_lock: Mutex::new(()),
                             cap: g.links[lid].queue.capacity(),
-                            has_worker: AtomicBool::new(false),
                             stopped: AtomicBool::new(false),
                         }));
                         continue;
@@ -647,15 +647,16 @@ impl GraphCore {
         for h in handles {
             let _ = h.join();
         }
-        if let Some(s) = lock(&self.sched).take() {
+        // A worker handing off its next batch may still need sched. Release
+        // the slot lock before joining it, even after admission has closed.
+        let scheduler = lock(&self.sched).take();
+        if let Some(s) = scheduler {
             s.shutdown();
         }
         // A callback may have requested stop while a scheduler job was still
         // running. The scheduler is now fully joined, so no graph-owned job
         // can access node users after this point.
-        // 5) 回收滞留帧. Producers are serialized with this final drain by
-        // submit_lock; all node threads have either exited or observed the
-        // stopping state above.
+        // 5) 回收滞留帧。执行体入队、任务提交与最终清空均由 mx 串行化。
         {
             let g = lock(&self.inner);
             for l in g.links.values() {
@@ -665,14 +666,12 @@ impl GraphCore {
         let execs = lock(&self.execs).clone();
         for e in execs {
             let frames = {
-                let _submit = lock(&e.submit_lock);
                 let mut st = lock(&e.mx);
-                st.drain(..).collect::<Vec<_>>()
+                std::mem::take(&mut st.frames)
             };
             for f in frames {
                 unsafe { release_frame(f) };
             }
-            e.has_worker.store(false, Ordering::Release);
             e.cv.notify_all();
         }
         ffi::KOPAW_OK
@@ -811,60 +810,59 @@ impl GraphCore {
 
     /// 池模式：向执行体推帧（有界 + 条件变量背压），并唤醒 drain 任务。
     fn exec_push(&self, exec: &Arc<NodeExec>, frame: *mut KopawFrame) -> i32 {
-        // Admission covers both queue insertion and drain-task submission. The
-        // final stop-time drain takes the same lock, so it cannot race a
-        // producer that has passed the state check but has not inserted yet.
-        let _submit = lock(&exec.submit_lock);
         let mut st = lock(&exec.mx);
         loop {
-            if exec.stopped.load(Ordering::Acquire)
-                || (self.state.load(Ordering::Acquire) as i32) >= ffi::KOPAW_STATE_STOPPING
-            {
-                exec.stopped.store(true, Ordering::Release);
+            if exec.stopped.load(Ordering::Acquire) || self.state() >= ffi::KOPAW_STATE_STOPPING {
                 drop(st);
                 unsafe { release_frame(frame) };
-                exec.cv.notify_all();
                 return ffi::KOPAW_E_STOPPED;
             }
-            if st.len() < exec.cap {
-                st.push_back(frame);
+            if st.frames.len() < exec.cap {
                 break;
             }
-            let (s2, _t) = exec
-                .cv
-                .wait_timeout(st, Duration::from_millis(5))
-                .unwrap_or_else(|p| p.into_inner());
-            st = s2;
-        }
-        drop(st);
-        // 认领并提交 drain 任务
-        if !exec.has_worker.swap(true, Ordering::AcqRel) {
-            let sched = lock(&self.sched).clone();
-            let accepted = if let Some(s) = sched {
-                let this = GraphRef(self);
-                let e = exec.clone();
-                s.submit(Box::new(move || this.drain_job(&e)))
+            // A worker waiting for space can be the only thread able to run
+            // this downstream job. Claim only that node, never an arbitrary
+            // queued callback. External producers retain normal backpressure.
+            if st.scheduled
+                && !st.running
+                && lock(&self.sched)
+                    .as_ref()
+                    .is_some_and(|s| s.is_worker_thread(std::thread::current().id()))
+            {
+                st.running = true;
+                drop(st);
+                self.drain_claimed(exec);
+                st = lock(&exec.mx);
             } else {
-                false
-            };
-            if !accepted {
-                // The frame is already owned by exec.mx. Close admission and
-                // release the whole body here; stop() will not double-release
-                // it because it takes submit_lock before draining.
-                exec.stopped.store(true, Ordering::Release);
-                exec.has_worker.store(false, Ordering::Release);
-                let frames = {
-                    let mut st = lock(&exec.mx);
-                    st.drain(..).collect::<Vec<_>>()
-                };
-                exec.cv.notify_all();
-                for f in frames {
-                    unsafe { release_frame(f) };
-                }
-                return ffi::KOPAW_E_STOPPED;
+                (st, _) = exec
+                    .cv
+                    .wait_timeout(st, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner());
             }
         }
-        ffi::KOPAW_OK
+        st.frames.push_back(frame);
+        if st.running || st.scheduled || self.schedule_drain(exec, &mut st) {
+            return ffi::KOPAW_OK;
+        }
+        exec.stopped.store(true, Ordering::Release);
+        let rejected = std::mem::take(&mut st.frames);
+        drop(st);
+        exec.cv.notify_all();
+        for f in rejected {
+            unsafe { release_frame(f) };
+        }
+        ffi::KOPAW_E_STOPPED
+    }
+
+    /// Called under mx. The job must acquire mx before it can consume the ticket.
+    fn schedule_drain(&self, exec: &Arc<NodeExec>, st: &mut ExecQueue) -> bool {
+        let scheduler = lock(&self.sched).clone();
+        if let Some(s) = scheduler {
+            let this = GraphRef(self);
+            let e = exec.clone();
+            st.scheduled = s.submit(Box::new(move || this.drain_job(&e)));
+        }
+        st.scheduled
     }
 
     /// 自驱动节点按端口拉取：从指定输入端口队列取一帧，所有权转移给调用方。
@@ -904,13 +902,25 @@ impl GraphCore {
         }
     }
 
-    /// 池模式 drain 任务：串行消费执行体待处理帧并调用节点 send。
-    /// （由调度器工作者执行；has_worker 认领保证单节点严格串行。）
+    /// 调度器任务只消费自己的票据。若已有协助者，它会接手后续帧。
     fn drain_job(&self, exec: &Arc<NodeExec>) {
+        let mut st = lock(&exec.mx);
+        st.scheduled = false;
+        if st.running || st.frames.is_empty() {
+            return;
+        }
+        st.running = true;
+        drop(st);
+        self.drain_claimed(exec);
+    }
+
+    /// 持有该节点的唯一执行权；调用外部回调时不持锁。
+    fn drain_claimed(&self, exec: &Arc<NodeExec>) {
+        let _engine = EngineThreadGuard::enter();
         loop {
             let batch: Vec<*mut KopawFrame> = {
                 let mut st = lock(&exec.mx);
-                st.drain(..).collect()
+                st.frames.drain(..).collect()
             };
             // Draining frees all queue capacity at once. Wake producers here
             // rather than making them wait for the periodic timeout.
@@ -922,10 +932,7 @@ impl GraphCore {
                 }
                 let t0 = Instant::now();
                 let rc = match exec.vt.send {
-                    Some(send) => {
-                        let _engine = EngineThreadGuard::enter();
-                        unsafe { send(exec.user, f) }
-                    }
+                    Some(send) => unsafe { send(exec.user, f) },
                     None => ffi::KOPAW_E_GENERIC,
                 };
                 let us = t0.elapsed().as_micros() as u64;
@@ -940,27 +947,28 @@ impl GraphCore {
                         unsafe { release_frame(r) };
                     }
                     unsafe { self.report_error(&exec.name, rc) };
-                    let mut st = lock(&exec.mx);
-                    for r in st.drain(..) {
+                    let queued = {
+                        let mut st = lock(&exec.mx);
+                        exec.stopped.store(true, Ordering::Release);
+                        st.running = false;
+                        std::mem::take(&mut st.frames)
+                    };
+                    exec.cv.notify_all();
+                    for r in queued {
                         unsafe { release_frame(r) };
                     }
-                    exec.stopped.store(true, Ordering::Release);
-                    exec.has_worker.store(false, Ordering::Release);
-                    exec.cv.notify_all();
                     return;
                 }
             }
-            // 队列已空：释放认领；锁内复查避免丢失唤醒
-            let st = lock(&exec.mx);
-            if st.is_empty() {
-                exec.has_worker.store(false, Ordering::Release);
-                if st.is_empty() {
-                    return;
-                }
-                if exec.has_worker.swap(true, Ordering::AcqRel) {
-                    return; // 已被其他任务认领
-                }
+            // Yield after one bounded batch so a hot source cannot monopolize
+            // the pool. Reuse a pending ticket, including during assistance.
+            let mut st = lock(&exec.mx);
+            if st.frames.is_empty() || st.scheduled || self.schedule_drain(exec, &mut st) {
+                st.running = false;
+                exec.cv.notify_all();
+                return;
             }
+            // Shutdown closed admission. Keep ownership and release the tail.
         }
     }
 
@@ -1866,7 +1874,9 @@ mod tests {
     /// 透传节点：把收到的帧原样 emit 下游（emit 接管当前引用，不再 release）
     unsafe extern "C" fn pass_send(user: *mut c_void, f: *mut KopawFrame) -> i32 {
         let s = &*(user as *const PassState);
-        (*s.g).emit(s.out, f)
+        // emit consumes this reference even when a concurrent stop rejects it.
+        (*s.g).emit(s.out, f);
+        KOPAW_OK
     }
 
     #[test]
@@ -2271,13 +2281,164 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!((*sink).calls.load(Ordering::SeqCst), 1);
-            assert!(lock(&g.execs).iter().all(|e| {
-                !e.has_worker.load(Ordering::SeqCst) && e.stopped.load(Ordering::SeqCst)
-            }));
+            let calls = (*sink).calls.load(Ordering::SeqCst);
             g.shutdown();
+            assert_eq!(calls, 1);
+            assert!(lock(&g.execs).iter().all(|e| {
+                let st = lock(&e.mx);
+                !st.running
+                    && !st.scheduled
+                    && st.frames.is_empty()
+                    && e.stopped.load(Ordering::SeqCst)
+            }));
             assert_eq!(leak.load(Ordering::SeqCst), 0, "error path leaked frames");
             let _ = Box::from_raw(src);
+        }
+    }
+
+    #[test]
+    fn pool_backpressure_preserves_fifo_and_ownership() {
+        // Model a decoder producing multiple frames per input. Yielding at
+        // callback boundaries alone cannot resolve this capacity-one chain.
+        unsafe extern "C" fn expand(user: *mut c_void, f: *mut KopawFrame) -> i32 {
+            let pass = &*(user as *const PassState);
+            let header = (*f).dma_buf_handle as usize as *const MockHdr;
+            let leak = &*(*header).ctr;
+            let pts = (*f).pts * 8;
+            let eos = (*f).flags & KOPAW_FRAME_FLAG_EOS != 0;
+            release_frame(f);
+            for i in 0..if eos { 1 } else { 8 } {
+                if (*pass.g).emit(pass.out, make_frame(leak, pts + i, eos)) != KOPAW_OK {
+                    break;
+                }
+            }
+            KOPAW_OK
+        }
+        #[derive(Clone, Copy)]
+        enum End {
+            Eos,
+            Stop,
+            Error,
+        }
+        struct OrderedSink {
+            graph: *const GraphCore,
+            next: AtomicUsize,
+            active: AtomicBool,
+            invalid: AtomicBool,
+            end: End,
+        }
+        unsafe extern "C" fn receive(user: *mut c_void, f: *mut KopawFrame) -> i32 {
+            let sink = &*(user as *const OrderedSink);
+            let overlap = sink.active.swap(true, Ordering::SeqCst);
+            let index = sink.next.fetch_add(1, Ordering::SeqCst);
+            let eos = (*f).flags & KOPAW_FRAME_FLAG_EOS != 0;
+            if overlap || (*f).pts != index as i64 || eos != (index == 128) {
+                sink.invalid.store(true, Ordering::SeqCst);
+            }
+            if index == 7 && matches!(sink.end, End::Error) {
+                sink.active.store(false, Ordering::SeqCst);
+                return ffi::KOPAW_E_GENERIC; // engine still owns this frame
+            }
+            release_frame(f);
+            if index == 7 && matches!(sink.end, End::Stop) {
+                (*sink.graph).stop();
+            } else if eos {
+                (*sink.graph).note_sink_input_done();
+            }
+            sink.active.store(false, Ordering::SeqCst);
+            KOPAW_OK
+        }
+
+        for (workers, end) in [
+            (1, End::Eos),
+            (2, End::Eos),
+            (1, End::Stop),
+            (1, End::Error),
+        ] {
+            let g = GraphCore::new();
+            g.set_workers(workers);
+            let leak = AtomicUsize::new(0);
+            let mut src = SrcState {
+                out: KopawOutput { id: 0 },
+                g: &g,
+                leak: &leak,
+                n: 16,
+            };
+            let mut sink = OrderedSink {
+                graph: &g,
+                next: AtomicUsize::new(0),
+                active: AtomicBool::new(false),
+                invalid: AtomicBool::new(false),
+                end,
+            };
+            let vt = KopawNodeVTable {
+                struct_size: size_of::<KopawNodeVTable>() as u32,
+                run: Some(source_run),
+                send: None,
+                stop: None,
+                destroy: None,
+                bind_output: None,
+                send_port: None,
+            };
+            let id = add_named_node(
+                &g,
+                "src",
+                std::ptr::addr_of_mut!(src).cast(),
+                vt,
+                1,
+                false,
+                false,
+            );
+            src.out = g.node_output(id, 0).unwrap();
+            let mut out = src.out;
+            for stage in 0..3 {
+                let pass = Box::into_raw(Box::new(PassState {
+                    out: KopawOutput { id: 0 },
+                    g: &g,
+                }));
+                let pass_vt = KopawNodeVTable {
+                    run: None,
+                    send: Some(if stage == 0 { expand } else { pass_send }),
+                    destroy: Some(pass_destroy),
+                    ..vt
+                };
+                let id = add_named_node(&g, "pass", pass.cast(), pass_vt, 1, false, false);
+                assert_eq!(g.connect(out, id, 0, 1), KOPAW_OK);
+                out = g.node_output(id, 0).unwrap();
+                unsafe { (*pass).out = out };
+            }
+            let sink_vt = KopawNodeVTable {
+                run: None,
+                send: Some(receive),
+                ..vt
+            };
+            let id = add_named_node(
+                &g,
+                "sink",
+                std::ptr::addr_of_mut!(sink).cast(),
+                sink_vt,
+                0,
+                true,
+                false,
+            );
+            assert_eq!(g.connect(out, id, 0, 1), KOPAW_OK);
+            let rc = g.start();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while g.state() == ffi::KOPAW_STATE_RUNNING && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let state = g.state();
+            g.shutdown();
+            assert_eq!(leak.load(Ordering::SeqCst), 0);
+            assert!(!sink.invalid.load(Ordering::SeqCst));
+            assert!(rc == KOPAW_OK || (matches!(end, End::Stop) && rc == KOPAW_E_STOPPED));
+            let (expected_state, count) = match end {
+                End::Eos => (KOPAW_STATE_FINISHED, 129),
+                End::Stop => (KOPAW_STATE_STOPPING, 8),
+                End::Error => (ffi::KOPAW_STATE_ERROR, 8),
+            };
+            assert_eq!(state, expected_state, "workers={workers}");
+            assert_eq!(sink.next.load(Ordering::SeqCst), count);
         }
     }
 
