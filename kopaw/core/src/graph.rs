@@ -19,7 +19,7 @@ use crate::scheduler::Scheduler;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,8 +102,6 @@ pub(crate) struct GraphCore {
     emitted_total: AtomicU64,
     /// 因输出未连接而被丢弃的帧数
     dropped_unconnected: AtomicU64,
-    /// P2 池调度：worker 数（0 = 每节点一线程）；构建期设置
-    workers: AtomicUsize,
     /// 池模式下响应式节点的执行体
     execs: Mutex<Vec<Arc<NodeExec>>>,
     sched: Mutex<Option<Arc<Scheduler>>>,
@@ -177,6 +175,8 @@ struct Inner {
     links: HashMap<u64, Link>,
     /// 输出端口 id → 出边链路 id 列表
     out_to_link: HashMap<u64, Vec<u64>>,
+    /// 与拓扑一起在启动时冻结；0 表示每节点一线程。
+    workers: u32,
     started: bool,
     destroyed: bool,
     sink_total: usize,
@@ -197,6 +197,7 @@ impl GraphCore {
                 nodes: HashMap::new(),
                 links: HashMap::new(),
                 out_to_link: HashMap::new(),
+                workers: 0,
                 started: false,
                 destroyed: false,
                 sink_total: 0,
@@ -215,7 +216,6 @@ impl GraphCore {
             stats: Mutex::new(Vec::new()),
             emitted_total: AtomicU64::new(0),
             dropped_unconnected: AtomicU64::new(0),
-            workers: AtomicUsize::new(0),
             execs: Mutex::new(Vec::new()),
             sched: Mutex::new(None),
         }
@@ -270,11 +270,11 @@ impl GraphCore {
 
     /// P2：设置池调度 worker 数（0 = 每节点一线程）；仅构建期有效。
     pub fn set_workers(&self, workers: u32) -> u32 {
-        if workers == 0 {
-            return 0;
+        let mut g = lock(&self.inner);
+        if !g.started && self.state() == ffi::KOPAW_STATE_IDLE {
+            g.workers = workers;
         }
-        self.workers.store(workers as usize, Ordering::Relaxed);
-        workers
+        g.workers
     }
 
     fn output_id(node: u32, port: u32) -> u64 {
@@ -352,7 +352,9 @@ impl GraphCore {
         // stop could observe an empty thread list, return, and then start could
         // publish newly spawned threads after teardown had already completed.
         let stop_guard = lock(&self.stop_lock);
-        let jobs: Vec<NodeJob>;
+        let mut jobs = Vec::new();
+        let mut execs = Vec::new();
+        let workers;
         {
             let mut g = lock(&self.inner);
             if g.started || self.state.load(Ordering::Acquire) != ffi::KOPAW_STATE_IDLE as u8 {
@@ -362,26 +364,64 @@ impl GraphCore {
             g.sink_total = g.nodes.values().filter(|n| n.is_sink).count();
             g.sink_done = 0;
             g.sink_done_nodes.clear();
-            jobs = g
-                .nodes
-                .iter()
-                .map(|(id, n)| NodeJob {
-                    node: *id,
-                    user: n.user,
-                    vt: n.vt,
-                    is_sink: n.is_sink,
-                    self_driven: n.self_driven,
-                    name: n.name.clone(),
-                    stat: n.stat.clone(),
-                    in_queues: n
-                        .inputs
-                        .iter()
-                        .map(|lid| lid.map(|l| g.links[&l].queue.clone()))
-                        .collect(),
-                })
-                .collect();
+            workers = g.workers;
+            // 先确定全部投递目标，再允许任何生产者运行。多输入节点即使
+            // 只连接了一个端口，也必须通过 send_port 保留原始端口号。
+            for (&id, n) in &g.nodes {
+                let kind = match (n.self_driven, n.inputs.as_slice()) {
+                    (true, _) => NodeKind::Run,
+                    (false, [Some(lid)]) if workers > 0 => {
+                        execs.push(Arc::new(NodeExec {
+                            node_id: id,
+                            name: n.name.clone(),
+                            user: n.user,
+                            vt: n.vt,
+                            stat: n.stat.clone(),
+                            mx: Mutex::new(VecDeque::new()),
+                            cv: Condvar::new(),
+                            submit_lock: Mutex::new(()),
+                            cap: g.links[lid].queue.capacity(),
+                            has_worker: AtomicBool::new(false),
+                            stopped: AtomicBool::new(false),
+                        }));
+                        continue;
+                    }
+                    (false, [Some(lid)]) => NodeKind::Reactive(g.links[lid].queue.clone()),
+                    (false, inputs) if inputs.iter().any(Option::is_some) => {
+                        NodeKind::MultiReactive(
+                            inputs
+                                .iter()
+                                .map(|lid| lid.map(|l| g.links[&l].queue.clone()))
+                                .collect(),
+                        )
+                    }
+                    _ => NodeKind::Run,
+                };
+                jobs.push((
+                    kind,
+                    NodeJob {
+                        user: n.user,
+                        vt: n.vt,
+                        is_sink: n.is_sink,
+                        name: n.name.clone(),
+                        stat: n.stat.clone(),
+                    },
+                ));
+            }
         }
 
+        if workers > 0 {
+            let scheduler = Scheduler::new(workers as usize);
+            if scheduler.worker_count() == 0 {
+                scheduler.shutdown();
+                lock(&self.inner).started = false;
+                return ffi::KOPAW_E_GENERIC;
+            }
+            *lock(&self.sched) = Some(scheduler);
+            *lock(&self.execs) = execs;
+        }
+
+        // 宿主可能观察到 RUNNING 后立即 emit，不能先发布状态再逐个安装执行体。
         if self
             .state
             .compare_exchange(
@@ -392,109 +432,37 @@ impl GraphCore {
             )
             .is_err()
         {
-            let mut g = lock(&self.inner);
-            g.started = false;
-            return ffi::KOPAW_E_INVALID;
-        }
-
-        // P2：workers>0 → 池调度；响应式节点不再各占一线程
-        let workers = self.workers.load(Ordering::Relaxed);
-        if workers > 0 {
-            let scheduler = Scheduler::new(workers);
-            if scheduler.worker_count() == 0 {
-                scheduler.shutdown();
-                lock(&self.sched).take();
-                self.state
-                    .store(ffi::KOPAW_STATE_IDLE as u8, Ordering::Release);
-                let mut g = lock(&self.inner);
-                g.started = false;
-                return ffi::KOPAW_E_GENERIC;
-            }
-            *lock(&self.sched) = Some(scheduler);
+            drop(stop_guard);
+            self.stop();
+            return ffi::KOPAW_E_STOPPED;
         }
 
         let mut handles = Vec::with_capacity(jobs.len());
         let mut spawn_failed = false;
-        for job in jobs {
+        for (kind, job) in jobs {
             let this = GraphRef(self);
-            let kind = match (job.in_queues.iter().flatten().count(), job.self_driven) {
-                (0, _) => NodeKind::Source,
-                (_, true) => NodeKind::SelfDriven,
-                (1, false) => NodeKind::Reactive,
-                (_, false) => NodeKind::MultiReactive,
-            };
-            match kind {
-                NodeKind::Reactive if workers > 0 => {
-                    // 池模式：建执行体，不占线程
-                    let cap = job
-                        .in_queues
-                        .first()
-                        .and_then(|q| q.as_ref())
-                        .map(|q| q.capacity())
-                        .unwrap_or(4);
-                    let exec = Arc::new(NodeExec {
-                        node_id: job.node,
-                        name: job.name.clone(),
-                        user: job.user,
-                        vt: job.vt,
-                        stat: job.stat.clone(),
-                        mx: Mutex::new(VecDeque::new()),
-                        cv: Condvar::new(),
-                        submit_lock: Mutex::new(()),
-                        cap,
-                        has_worker: AtomicBool::new(false),
-                        stopped: AtomicBool::new(false),
-                    });
-                    lock(&self.execs).push(exec);
-                }
-                NodeKind::Reactive => {
-                    let q = job.in_queues[0].clone().expect("reactive has queue");
-                    let h = std::thread::Builder::new()
-                        .name(format!("kopaw:{}", job.name))
-                        .spawn(move || Self::reactive_loop(&this, &job, &q));
-                    if let Ok(h) = h {
-                        handles.push(h);
-                    } else {
-                        spawn_failed = true;
-                        break;
+            let h = std::thread::Builder::new()
+                .name(format!("kopaw:{}", job.name))
+                .spawn(move || match kind {
+                    NodeKind::Reactive(q) => Self::reactive_loop(&this, &job, &q),
+                    NodeKind::MultiReactive(queues) => {
+                        Self::reactive_multi_loop(&this, &job, &queues)
                     }
-                }
-                NodeKind::MultiReactive => {
-                    // 多入边响应式：单线程轮询全部端口并按端口调用 send_port，
-                    // 保持节点回调串行（与池模式 drain 的串行化约定一致）。
-                    let h = std::thread::Builder::new()
-                        .name(format!("kopaw:{}", job.name))
-                        .spawn(move || Self::reactive_multi_loop(&this, &job));
-                    if let Ok(h) = h {
-                        handles.push(h);
-                    } else {
-                        spawn_failed = true;
-                        break;
-                    }
-                }
-                _ => {
-                    // 源节点 / 自驱动节点：专线程运行 run()
-                    // 整体捕获 job（disjoint capture 会把 user 裸指针单独捕获）
-                    let job2: NodeJob = job;
-                    let h = std::thread::Builder::new()
-                        .name(format!("kopaw:{}", job2.name))
-                        .spawn(move || {
-                            let job = &job2;
-                            if let Some(run) = job.vt.run {
-                                let _engine = EngineThreadGuard::enter();
-                                let rc = unsafe { run(job.user) };
-                                if rc != ffi::KOPAW_OK {
-                                    unsafe { this.report_error(&job.name, rc) };
-                                }
+                    NodeKind::Run => {
+                        if let Some(run) = job.vt.run {
+                            let _engine = EngineThreadGuard::enter();
+                            let rc = unsafe { run(job.user) };
+                            if rc != ffi::KOPAW_OK {
+                                unsafe { this.report_error(&job.name, rc) };
                             }
-                        });
-                    if let Ok(h) = h {
-                        handles.push(h);
-                    } else {
-                        spawn_failed = true;
-                        break;
+                        }
                     }
-                }
+                });
+            if let Ok(h) = h {
+                handles.push(h);
+            } else {
+                spawn_failed = true;
+                break;
             }
         }
         lock(&self.threads).extend(handles);
@@ -560,12 +528,12 @@ impl GraphCore {
     /// 的 Stopped 全局一致（STOPPING/FINISHED 后所有端口同步解除阻塞）。
     /// EOS 转发契约与单入边一致：非汇聚节点自行 emit 下游，汇聚节点在自身
     /// 全部输入完成后经 kopaw_node_sink_done 记账。
-    fn reactive_multi_loop(this: &GraphRef, job: &NodeJob) {
+    fn reactive_multi_loop(this: &GraphRef, job: &NodeJob, queues: &[Option<Arc<FrameQueue>>]) {
         let send_port = match job.vt.send_port {
             Some(f) => f,
             None => return, // add_node 已校验；此处仅防御
         };
-        let n = job.in_queues.len();
+        let n = queues.len();
         let mut done = vec![false; n];
         let mut turn = 0usize;
         loop {
@@ -577,7 +545,7 @@ impl GraphCore {
             if done[p] {
                 continue;
             }
-            let queue = match &job.in_queues[p] {
+            let queue = match &queues[p] {
                 Some(q) => q,
                 None => {
                     done[p] = true; // 未连接端口视为终结
@@ -785,17 +753,14 @@ impl GraphCore {
         }
         let targets: Vec<Target> = {
             let g = lock(&self.inner);
-            let workers = self.workers.load(Ordering::Relaxed);
             let execs = lock(&self.execs);
             match g.out_to_link.get(&out.id) {
                 Some(lids) if !lids.is_empty() => lids
                     .iter()
                     .map(|lid| {
                         let l = &g.links[lid];
-                        if workers > 0 {
-                            if let Some(e) = execs.iter().find(|e| e.node_id == l.dst_node) {
-                                return Target::Exec(e.clone());
-                            }
+                        if let Some(e) = execs.iter().find(|e| e.node_id == l.dst_node) {
+                            return Target::Exec(e.clone());
                         }
                         Target::Queue(l.queue.clone())
                     })
@@ -1167,24 +1132,19 @@ impl GraphCore {
 // ---------------------------------------------------------------------------
 
 enum NodeKind {
-    Source,
-    SelfDriven,
-    /// 单入边响应式（send 驱动；池模式下可进入 NodeExec 池调度）
-    Reactive,
-    /// 多入边响应式（send_port 按端口驱动；始终专线程以保持节点内串行）
-    MultiReactive,
+    /// 源节点或自驱动节点。
+    Run,
+    Reactive(Arc<FrameQueue>),
+    /// 按声明的端口号索引，未连接端口保留空位。
+    MultiReactive(Vec<Option<Arc<FrameQueue>>>),
 }
 
 struct NodeJob {
-    node: u32,
     user: *mut c_void,
     vt: KopawNodeVTable,
     is_sink: bool,
-    self_driven: bool,
     name: String,
     stat: Arc<NodeStat>,
-    /// 每个输入端口一条队列（与端口下标对应；未连接端口为空）
-    in_queues: Vec<Option<Arc<FrameQueue>>>,
 }
 
 // 跨线程移交 NodeJob 是安全的：user 指向的 C++ 节点对象按 ABI 契约
@@ -1370,6 +1330,19 @@ mod tests {
         g.set_event_cb(Some(callback), &g as *const _ as *mut _);
         g.fire_event(ffi::KOPAW_EVENT_ERROR, ffi::KOPAW_E_GENERIC, b"reentrant\0");
         assert!(g.state() == ffi::KOPAW_STATE_IDLE);
+    }
+
+    #[test]
+    fn worker_configuration_freezes_at_start() {
+        let g = GraphCore::new();
+        assert_eq!(g.set_workers(2), 2);
+        assert_eq!(g.set_workers(0), 0);
+        assert_eq!(g.start(), KOPAW_OK);
+        let pooled = lock(&g.sched).is_some();
+        let workers = g.set_workers(3);
+        g.shutdown();
+        assert!(!pooled);
+        assert_eq!(workers, 0);
     }
 
     #[test]
@@ -2380,6 +2353,136 @@ mod tests {
             g.shutdown();
             assert_eq!(leak.load(Ordering::SeqCst), 0, "pool mode frames leaked");
             let _ = Box::from_raw(src);
+        }
+    }
+
+    #[test]
+    fn first_frame_after_running_reaches_pooled_sink() {
+        let g = GraphCore::new();
+        g.set_workers(2);
+        let leak = AtomicUsize::new(0);
+        let mut sink = SinkState {
+            g: &g,
+            got: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+        };
+        let vt = KopawNodeVTable {
+            struct_size: size_of::<KopawNodeVTable>() as u32,
+            run: None,
+            send: Some(sink_send),
+            stop: None,
+            destroy: None,
+            bind_output: None,
+            send_port: None,
+        };
+        let src = add_named_node(&g, "external", std::ptr::null_mut(), vt, 1, false, false);
+        let dst = add_named_node(
+            &g,
+            "sink",
+            std::ptr::addr_of_mut!(sink).cast(),
+            vt,
+            0,
+            true,
+            false,
+        );
+        let out = g.node_output(src, 0).unwrap();
+        assert_eq!(g.connect(out, dst, 0, 1), KOPAW_OK);
+
+        // A host producer may observe RUNNING before start() returns. A single
+        // EOS must suffice; there is no later emit to trigger another drain.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (started, sent) = std::thread::scope(|scope| {
+            let starter = scope.spawn(|| g.start());
+            while g.state() == ffi::KOPAW_STATE_IDLE && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let sent = g.emit(out, unsafe { make_frame(&leak, 0, true) });
+            (starter.join().unwrap(), sent)
+        });
+        while g.state() == ffi::KOPAW_STATE_RUNNING && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        g.shutdown();
+        assert_eq!((started, sent), (KOPAW_OK, KOPAW_OK));
+        assert_eq!(g.state(), KOPAW_STATE_FINISHED);
+        assert_eq!(sink.got.load(Ordering::SeqCst), 1);
+        assert_eq!(leak.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sparse_multi_input_keeps_declared_port_in_both_modes() {
+        unsafe extern "C" fn send_port(
+            user: *mut c_void,
+            frame: *mut KopawFrame,
+            port: u32,
+        ) -> i32 {
+            if port != 1 {
+                return ffi::KOPAW_E_INVALID;
+            }
+            sink_send(user, frame)
+        }
+        for workers in [2, 0] {
+            let g = GraphCore::new();
+            g.set_workers(workers);
+            let leak = AtomicUsize::new(0);
+            let mut source = SrcState {
+                out: KopawOutput { id: 0 },
+                g: &g,
+                leak: &leak,
+                n: 2,
+            };
+            let mut sink = SinkState {
+                g: &g,
+                got: AtomicUsize::new(0),
+                finished: AtomicUsize::new(0),
+                errors: AtomicUsize::new(0),
+            };
+            let vt = KopawNodeVTable {
+                struct_size: size_of::<KopawNodeVTable>() as u32,
+                run: Some(source_run),
+                send: None,
+                stop: None,
+                destroy: None,
+                bind_output: None,
+                send_port: None,
+            };
+            let src = add_named_node(
+                &g,
+                "source",
+                std::ptr::addr_of_mut!(source).cast(),
+                vt,
+                1,
+                false,
+                false,
+            );
+            let dst = g
+                .add_node(
+                    "merge".into(),
+                    std::ptr::addr_of_mut!(sink).cast(),
+                    &KopawNodeVTable {
+                        run: None,
+                        send_port: Some(send_port),
+                        ..vt
+                    },
+                    0,
+                    3,
+                    1,
+                    true,
+                    false,
+                )
+                .unwrap();
+            source.out = g.node_output(src, 0).unwrap();
+            assert_eq!(g.connect(source.out, dst, 1, 1), KOPAW_OK);
+            assert_eq!(g.start(), KOPAW_OK);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while g.state() == ffi::KOPAW_STATE_RUNNING && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            g.shutdown();
+            assert_eq!(g.state(), KOPAW_STATE_FINISHED, "workers={workers}");
+            assert_eq!(sink.got.load(Ordering::SeqCst), 3);
+            assert_eq!(leak.load(Ordering::SeqCst), 0);
         }
     }
 
