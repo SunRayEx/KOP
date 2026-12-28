@@ -497,6 +497,7 @@ impl GraphCore {
 
     /// 响应式消费循环：引擎代为拉取并调用节点的 send，同时记录节点耗时统计。
     fn reactive_loop(this: &GraphRef, job: &NodeJob, queue: &Arc<FrameQueue>) {
+        let _engine = EngineThreadGuard::enter();
         loop {
             match queue.recv(Duration::from_millis(2)) {
                 RecvResult::Stopped => break,
@@ -541,6 +542,7 @@ impl GraphCore {
     /// EOS 转发契约与单入边一致：非汇聚节点自行 emit 下游，汇聚节点在自身
     /// 全部输入完成后经 kopaw_node_sink_done 记账。
     fn reactive_multi_loop(this: &GraphRef, job: &NodeJob, queues: &[Option<Arc<FrameQueue>>]) {
+        let _engine = EngineThreadGuard::enter();
         let send_port = match job.vt.send_port {
             Some(f) => f,
             None => return, // add_node 已校验；此处仅防御
@@ -669,11 +671,13 @@ impl GraphCore {
         // running. The scheduler is now fully joined, so no graph-owned job
         // can access node users after this point.
         // 5) 回收滞留帧。执行体入队、任务提交与最终清空均由 mx 串行化。
-        {
+        let queues: Vec<_> = {
             let g = lock(&self.inner);
-            for l in g.links.values() {
-                l.queue.drain_release();
-            }
+            g.links.values().map(|l| l.queue.clone()).collect()
+        };
+        let _callback = StopCallbackGuard::enter();
+        for queue in queues {
+            queue.drain_release();
         }
         let execs = lock(&self.execs).clone();
         for e in execs {
@@ -776,13 +780,14 @@ impl GraphCore {
                         Target::Queue(l.queue.clone())
                     })
                     .collect(),
-                _ => {
-                    self.dropped_unconnected.fetch_add(1, Ordering::Relaxed);
-                    unsafe { release_frame(frame) };
-                    return ffi::KOPAW_OK;
-                }
+                _ => Vec::new(),
             }
         };
+        if targets.is_empty() {
+            self.dropped_unconnected.fetch_add(1, Ordering::Relaxed);
+            unsafe { release_frame(frame) };
+            return ffi::KOPAW_OK;
+        }
         // tee 前提：帧必须支持引用计数
         if targets.len() > 1 && unsafe { (*frame).retain.is_none() } {
             self.dropped_unconnected.fetch_add(1, Ordering::Relaxed);
@@ -1638,6 +1643,40 @@ mod tests {
     }
 
     #[test]
+    fn stop_does_not_hold_scheduler_lock_while_joining_worker() {
+        let graph = Arc::new(GraphCore::new());
+        graph
+            .state
+            .store(ffi::KOPAW_STATE_RUNNING as u8, Ordering::Release);
+        let scheduler = Scheduler::new(1);
+        *lock(&graph.sched) = Some(scheduler.clone());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker_graph = graph.clone();
+        assert!(scheduler.submit(Box::new(move || {
+            ready_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut unlocked = false;
+            while Instant::now() < deadline {
+                if let Ok(sched) = worker_graph.sched.try_lock() {
+                    if sched.is_none() {
+                        unlocked = true;
+                        break;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            result_tx.send(unlocked).unwrap();
+        })));
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stop_graph = graph.clone();
+        let stopper = std::thread::spawn(move || stop_graph.stop());
+        let unlocked = result_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(stopper.join().unwrap(), KOPAW_OK);
+        assert!(unlocked, "scheduler lock was held while joining worker");
+    }
+
+    #[test]
     fn stop_from_pool_worker_does_not_self_join() {
         struct StopSendState {
             graph: *const GraphCore,
@@ -2252,6 +2291,183 @@ mod tests {
             assert_eq!(leak.load(Ordering::SeqCst), 0, "tee 引用计数必须归零");
             let _ = Box::from_raw(src);
         }
+    }
+
+    #[test]
+    fn stop_releases_queued_frames_outside_inner_lock() {
+        unsafe extern "C" fn check_release(frame: *mut KopawFrame) {
+            let graph = &*((*frame).user_data as *const GraphCore);
+            if let Ok(_guard) = graph.inner.try_lock() {
+                graph.dropped_unconnected.fetch_add(1, Ordering::SeqCst);
+            }
+            if in_reentrant_callback_or_engine_thread() && graph.stop() == KOPAW_OK {
+                graph.dropped_unconnected.fetch_add(1, Ordering::SeqCst);
+            }
+            mock_release(frame);
+        }
+
+        let g = GraphCore::new();
+        let queue = Arc::new(FrameQueue::new(1, g.state.clone()));
+        let leak = AtomicUsize::new(0);
+        let frame = unsafe { make_frame(&leak, 0, false) };
+        unsafe {
+            (*frame).user_data = &g as *const _ as *mut c_void;
+            (*frame).release = Some(check_release);
+        }
+        assert!(matches!(queue.send(frame), SendResult::Ok));
+        lock(&g.inner).links.insert(
+            0,
+            Link {
+                src_node: 0,
+                src_port: 0,
+                dst_node: 0,
+                queue,
+            },
+        );
+        assert_eq!(g.stop(), KOPAW_OK);
+        assert_eq!(g.dropped_unconnected.load(Ordering::SeqCst), 2);
+        assert_eq!(leak.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unconnected_emit_releases_outside_graph_locks() {
+        unsafe extern "C" fn check_release(frame: *mut KopawFrame) {
+            let graph = &*((*frame).user_data as *const GraphCore);
+            if graph.inner.try_lock().is_ok() && graph.execs.try_lock().is_ok() {
+                graph.emitted_total.fetch_add(1, Ordering::SeqCst);
+            }
+            mock_release(frame);
+        }
+
+        let g = GraphCore::new();
+        let leak = AtomicUsize::new(0);
+        let frame = unsafe { make_frame(&leak, 0, false) };
+        unsafe {
+            (*frame).user_data = &g as *const _ as *mut c_void;
+            (*frame).release = Some(check_release);
+        }
+        assert_eq!(g.emit(KopawOutput { id: 0 }, frame), KOPAW_OK);
+        assert_eq!(g.emitted_total.load(Ordering::SeqCst), 1);
+        assert_eq!(leak.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rejected_pool_frame_release_runs_outside_locks() {
+        unsafe extern "C" fn check_release(frame: *mut KopawFrame) {
+            let exec = &*((*frame).user_data as *const NodeExec);
+            let queue = exec.mx.try_lock();
+            if queue.is_ok() {
+                exec.stat.delivered.fetch_add(1, Ordering::SeqCst);
+            }
+            mock_release(frame);
+        }
+
+        let g = GraphCore::new();
+        g.state
+            .store(ffi::KOPAW_STATE_RUNNING as u8, Ordering::Release);
+        let exec = Arc::new(NodeExec {
+            node_id: 0,
+            name: "test".into(),
+            user: std::ptr::null_mut(),
+            vt: KopawNodeVTable {
+                struct_size: size_of::<KopawNodeVTable>() as u32,
+                run: None,
+                send: None,
+                stop: None,
+                destroy: None,
+                bind_output: None,
+                send_port: None,
+            },
+            stat: Arc::new(NodeStat::default()),
+            mx: Mutex::new(ExecQueue::default()),
+            cv: Condvar::new(),
+            link: Arc::new(FrameQueue::new(1, g.state.clone())),
+            stopped: AtomicBool::new(true),
+        });
+        let leak = AtomicUsize::new(0);
+        for stopped in [true, false] {
+            exec.stopped.store(stopped, Ordering::SeqCst);
+            let frame = unsafe { make_frame(&leak, 0, false) };
+            unsafe {
+                (*frame).user_data = Arc::as_ptr(&exec) as *mut c_void;
+                (*frame).release = Some(check_release);
+            }
+            assert_eq!(g.exec_push(&exec, frame), ffi::KOPAW_E_STOPPED);
+        }
+        assert_eq!(exec.stat.delivered.load(Ordering::SeqCst), 2);
+        assert_eq!(leak.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pool_send_error_releases_batch_and_queue_outside_lock() {
+        struct Context {
+            exec: *const NodeExec,
+            queued: *mut KopawFrame,
+            unlocked: AtomicUsize,
+            engine_context: AtomicUsize,
+        }
+        unsafe extern "C" fn fail_send(user: *mut c_void, _: *mut KopawFrame) -> i32 {
+            let ctx = &*(user as *const Context);
+            lock(&(*ctx.exec).mx).frames.push_back(ctx.queued);
+            ffi::KOPAW_E_GENERIC
+        }
+        unsafe extern "C" fn check_release(frame: *mut KopawFrame) {
+            let ctx = &*((*frame).user_data as *const Context);
+            if (*ctx.exec).mx.try_lock().is_ok() {
+                ctx.unlocked.fetch_add(1, Ordering::SeqCst);
+            }
+            if in_reentrant_callback_or_engine_thread() {
+                ctx.engine_context.fetch_add(1, Ordering::SeqCst);
+            }
+            mock_release(frame);
+        }
+
+        let g = GraphCore::new();
+        g.state
+            .store(ffi::KOPAW_STATE_RUNNING as u8, Ordering::Release);
+        let mut exec = Arc::new(NodeExec {
+            node_id: 0,
+            name: "fail".into(),
+            user: std::ptr::null_mut(),
+            vt: KopawNodeVTable {
+                struct_size: size_of::<KopawNodeVTable>() as u32,
+                run: None,
+                send: Some(fail_send),
+                stop: None,
+                destroy: None,
+                bind_output: None,
+                send_port: None,
+            },
+            stat: Arc::new(NodeStat::default()),
+            mx: Mutex::new(ExecQueue::default()),
+            cv: Condvar::new(),
+            link: Arc::new(FrameQueue::new(3, g.state.clone())),
+            stopped: AtomicBool::new(false),
+        });
+        let leak = AtomicUsize::new(0);
+        let frames: Vec<_> = (0..3)
+            .map(|i| unsafe { make_frame(&leak, i, false) })
+            .collect();
+        let mut ctx = Context {
+            exec: Arc::as_ptr(&exec),
+            queued: frames[2],
+            unlocked: AtomicUsize::new(0),
+            engine_context: AtomicUsize::new(0),
+        };
+        Arc::get_mut(&mut exec).unwrap().user = &mut ctx as *mut _ as *mut c_void;
+        for &frame in &frames {
+            unsafe {
+                (*frame).user_data = &mut ctx as *mut _ as *mut c_void;
+                (*frame).release = Some(check_release);
+            }
+        }
+        lock(&exec.mx).frames.extend(frames[..2].iter().copied());
+        g.drain_job(&exec);
+        assert_eq!(ctx.unlocked.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.engine_context.load(Ordering::SeqCst), 3);
+        assert_eq!(leak.load(Ordering::SeqCst), 0);
+        assert!(exec.stopped.load(Ordering::SeqCst));
+        assert!(!lock(&exec.mx).running);
     }
 
     /// P2 池调度：与 source_pass_sink 相同的图，用 worker 池代替每节点一线程。

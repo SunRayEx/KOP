@@ -87,8 +87,15 @@ impl FrameQueue {
 
     fn note_enqueue(&self) {
         use std::sync::atomic::Ordering;
-        let enq = self.stats.enqueued.fetch_add(1, Ordering::Relaxed) + 1;
-        let occ = enq - self.stats.dequeued.load(Ordering::Relaxed);
+        let enq = self
+            .stats
+            .enqueued
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        // 入队/出队计数独立采样，出队可能先被记录；峰值按容量截断。
+        let occ = enq
+            .saturating_sub(self.stats.dequeued.load(Ordering::Relaxed))
+            .min(self.cap as u64);
         self.stats.max_occ.fetch_max(occ, Ordering::Relaxed);
     }
 
@@ -165,7 +172,10 @@ impl FrameQueue {
     /// 立即取走一帧（无等待）；自驱动节点在无新帧时用于保持渲染循环。
     #[allow(dead_code)] // 引擎 API 预留（非自驱动的轮询场景）
     pub fn try_recv(&self) -> Option<*mut KopawFrame> {
-        self.rx.try_recv().ok().map(|SendFrame(f)| f)
+        self.rx.try_recv().ok().map(|SendFrame(f)| {
+            self.note_dequeue();
+            f
+        })
     }
 
     /// 唤醒阻塞在发送上的生产者：crossbeam 通道无显式唤醒原语，
@@ -187,6 +197,20 @@ mod tests {
     use super::*;
     use crate::ffi::{KopawColorMetadata, KopawSyncFence};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn enqueue_stats_tolerate_dequeue_recorded_first() {
+        let queue = FrameQueue::new(1, Arc::new(AtomicU8::new(0)));
+        queue.note_dequeue();
+        queue.note_enqueue();
+        assert_eq!(queue.stats.max_occ.load(Ordering::Relaxed), 0);
+        queue.note_enqueue();
+        queue.note_enqueue();
+        assert_eq!(queue.stats.max_occ.load(Ordering::Relaxed), 1);
+        queue.stats.enqueued.store(u64::MAX, Ordering::Relaxed);
+        queue.note_enqueue();
+        assert_eq!(queue.stats.enqueued.load(Ordering::Relaxed), 0);
+    }
 
     struct Counter {
         released: AtomicUsize,
@@ -224,6 +248,21 @@ mod tests {
             drm_fourcc: 0,
             color: KopawColorMetadata::default(),
         }))
+    }
+
+    #[test]
+    fn try_recv_counts_successful_dequeues() {
+        let counter = Counter {
+            released: AtomicUsize::new(0),
+        };
+        let q = FrameQueue::new(1, Arc::new(AtomicU8::new(0)));
+        assert!(q.try_recv().is_none());
+        assert!(matches!(q.send(frame(&counter)), SendResult::Ok));
+        let received = q.try_recv().unwrap();
+        assert_eq!(q.stats.enqueued.load(Ordering::SeqCst), 1);
+        assert_eq!(q.stats.dequeued.load(Ordering::SeqCst), 1);
+        unsafe { release_frame(received) };
+        assert_eq!(counter.released.load(Ordering::SeqCst), 1);
     }
 
     #[test]
