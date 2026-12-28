@@ -36,7 +36,7 @@ cmake --build --preset relwithdebinfo --target kopnet-sdk-test
 2. 媒体探测（缺失时自动调用 `scripts/gen-test-media.sh`）
 3. 管线数据面：解复用 → 解码（硬解探测/回退）→ 帧回调；分辨率/步长/数据合法、
    状态收敛（FINISHED）、性能基线 JSON
-4. 主动停止路径（stop → STOPPING 收敛，不挂死）
+4. 主动停止路径（stop → STOPPING 收敛，不挂死；stop 同步等待线程退出，`timeout_ms` 暂不生效）
 5. 错误路径（不存在媒体 → 干净失败并给出原因）
 6. lavfi 滤镜链（`--filter`，验证分辨率生效）
 
@@ -67,7 +67,7 @@ auto pipeline = kop::sdk::Pipeline::open(opts, &err);
 pipeline->start(&err);
 pipeline->wait_finished(30000);
 std::string stats = pipeline->stats_json();
-pipeline->stop(2000);
+pipeline->stop(2000);  // 同步等待停止；当前 timeout_ms 为兼容参数，不限制等待时间
 
 // ---- KOPMS：零拷贝发布（单线程使用）----
 kop::sdk::FramePublisher pub;

@@ -125,6 +125,9 @@
       EDID/DRM connector blob 能力探测和物理 KMS 直出仍待 KMS backend
 - [ ] 硬解零拷贝跨后端：CUVID（CUDA）原生导出需 EGL/DMA-BUF 互操作；
   NV12/P010 之外的原生表面格式按需扩展导出器
+- [x] CUDA/CUVID 硬件解码路径：按 FFmpeg codec 配置探测、CUDA device 初始化、
+  硬件帧下载与软件转换已实现；外部 NVIDIA RTX 5060 环境实测可用。
+  该验证不代表所有 GPU、codec/profile 均支持，也不包含 CUDA 原生 DMA-BUF 导出
 - [x] 播放器本地 Vulkan 导入失败时动态回退 CPU 路径：RenderNode 丢弃失败的
   外部帧并通知 VideoDecoderNode 关闭原生输出，后续帧走系统内存
 - [x] 色彩管线：range/matrix/transfer/primaries/HDR 元数据已纳入帧与 BUS 契约，
