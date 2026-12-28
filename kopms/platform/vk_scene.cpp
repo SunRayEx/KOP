@@ -172,6 +172,7 @@ struct VulkanScene::Impl {
     VkPipeline pipeline_yuv[kYuvFormatCount][kYuvChromaVariantCount]{};
     bool ycbcr_ok = false;
     bool hdr_sdr_warning_logged = false;
+    VkFormat target_format = VK_FORMAT_B8G8R8A8_UNORM;
     bool ext_swapchain_colorspace = false;
     bool ext_hdr_metadata = false;
     bool surface_hdr_capable = false;
@@ -179,6 +180,8 @@ struct VulkanScene::Impl {
     PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
     bool hdr_metadata_valid = false;
     VkHdrMetadataEXT hdr_metadata{};
+    KopawColorMetadata hdr_content_color{};
+    bool has_hdr_content_color = false;
 
     int output_color_primaries() const {
         switch (options.display.color_space) {
@@ -202,7 +205,10 @@ struct VulkanScene::Impl {
     }
 
     void update_hdr_metadata(const KopawColorMetadata& color) {
+        hdr_content_color = color;
+        has_hdr_content_color = true;
         if (!hdr_output || !ext_hdr_metadata || !set_hdr_metadata ||
+            swapchain == VK_NULL_HANDLE ||
             !(color.hdr.flags & KOPAW_HDR_FLAG_MASTERING_DISPLAY)) {
             return;
         }
@@ -661,7 +667,7 @@ struct VulkanScene::Impl {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+        ii.format = target_format;
         ii.extent = {options.width, options.height, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -731,7 +737,7 @@ struct VulkanScene::Impl {
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = t.image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = VK_FORMAT_B8G8R8A8_UNORM;
+        vi.format = target_format;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkfail(vkCreateImageView(ctx.device, &vi, nullptr, &t.view),
                    "vkCreateImageView(target)", error)) {
@@ -964,13 +970,17 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
     }
     if (!vkutil::pick_and_create_device(full_exts, optional_device_exts,
                                         &enabled_optional_exts, &s.ctx, error,
-                                        preferred_name)) {
+                                        preferred_name,
+                                        options.preferred_vendor_id,
+                                        options.preferred_device_id)) {
         KOP_LOG_WARN(kTag, "DRM modifier 导入不可用，降级无 modifier 设备（%s）",
                      error ? error->c_str() : "");
         enabled_optional_exts.clear();
         if (!vkutil::pick_and_create_device(device_exts, optional_device_exts,
                                             &enabled_optional_exts, &s.ctx, error,
-                                            preferred_name)) return true;
+                                            preferred_name,
+                                            options.preferred_vendor_id,
+                                            options.preferred_device_id)) return true;
     }
     s.ext_hdr_metadata = std::find(
         enabled_optional_exts.begin(), enabled_optional_exts.end(),
@@ -997,7 +1007,23 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
     }
 #endif
 
-    if (s.create_render_pass(VK_FORMAT_B8G8R8A8_UNORM, error)) return true;
+    s.target_format = VK_FORMAT_B8G8R8A8_UNORM;
+    s.hdr_output = false;
+    if (!s.windowed && direct_mode_ && options.display.hdr == HdrMode::HDR10) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(
+            s.ctx.physical, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp);
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) {
+            s.target_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            s.hdr_output = true;
+            KOP_LOG_INFO(kTag,
+                         "DRM 直出使用 HDR10/PQ 10-bit 合成目标（A2B10G10R10）");
+        } else {
+            KOP_LOG_WARN(kTag,
+                         "Vulkan 设备不支持 A2B10G10R10 颜色附件，直出回退 SDR");
+        }
+    }
+    if (s.create_render_pass(s.target_format, error)) return true;
     if (s.create_pipeline(error)) return true;
 
     VkCommandPoolCreateInfo pool{};
@@ -1048,8 +1074,9 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
 #ifdef KOPMS_SCENE_WINDOW
     if (s.windowed) {
         if (s.create_swapchain(error)) return true;
-        if (s.swap_format != VK_FORMAT_B8G8R8A8_UNORM) {
+        if (s.swap_format != s.target_format) {
             // 交换链格式与初始 render pass 不兼容：重建 render pass + 管线
+            s.target_format = s.swap_format;
             vkDestroyPipeline(s.ctx.device, s.pipeline, nullptr);
             vkDestroyRenderPass(s.ctx.device, s.render_pass, nullptr);
             s.pipeline = VK_NULL_HANDLE;
@@ -1218,7 +1245,7 @@ bool VulkanScene::submit(uint64_t window_id, const ImportRequest& request,
     item.chroma_variant = chroma_variant;
     item.color = request.color;
     item.has_color_metadata = request.has_color_metadata;
-    if (item.yuv && !s.hdr_sdr_warning_logged &&
+    if (item.yuv && !s.hdr_output && !s.hdr_sdr_warning_logged &&
         (item.color.transfer == KOPAW_COLOR_TRANSFER_PQ ||
          item.color.transfer == KOPAW_COLOR_TRANSFER_HLG)) {
         s.hdr_sdr_warning_logged = true;
@@ -1709,6 +1736,26 @@ void VulkanScene::complete_direct_present() {
     if (!impl_) return;
     // page-flip 完成：上一组合成帧可以释放。
     impl_->fire_releases();
+}
+
+// 场景公开的 HDR 直出状态与最近帧色彩元数据查询。
+bool VulkanScene::hdr_output_active() const {
+    return inited_ && impl_ && impl_->hdr_output;
+}
+
+uint32_t VulkanScene::composite_fourcc() const {
+    if (inited_ && impl_ && impl_->hdr_output) {
+        // VK_FORMAT_A2B10G10R10_UNORM_PACK32 ↔ DRM_FORMAT_ABGR2101010
+        return 0x30334241u;
+    }
+    // VK_FORMAT_B8G8R8A8_UNORM ↔ DRM_FORMAT_ARGB8888
+    return 0x34325241u;
+}
+
+bool VulkanScene::last_hdr_color_metadata(KopawColorMetadata* out) const {
+    if (!impl_ || !impl_->has_hdr_content_color || !out) return false;
+    *out = impl_->hdr_content_color;
+    return true;
 }
 
 }  // namespace kopms

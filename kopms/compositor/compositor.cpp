@@ -42,7 +42,9 @@
 #include "libinput_guard.hpp"
 #include "seat_session.hpp"
 #include "kop/log.h"
+#include "kop/drm_device.hpp"
 #include "dmabuf_bridge.hpp"
+#include "hdr_metadata.hpp"
 #include "input_state.hpp"
 #include "nested_output.hpp"
 #include "vk_scene.hpp"
@@ -62,6 +64,7 @@ struct RuntimeOptions {
     int seconds = 15;
     bool probe_drm = false;
     std::string drm_device = "/dev/dri/card0";
+    bool drm_device_explicit = false;
     bool enable_input = false;
     std::string seat = "seat0";
     bool direct_drm = false;
@@ -113,6 +116,7 @@ bool parse_options(int argc, char** argv, RuntimeOptions* options) {
     if (!options) return false;
     if (const char* value = std::getenv("KOPMS_DRM_DEVICE"); value && value[0] != '\0') {
         options->drm_device = value;
+        options->drm_device_explicit = true;
     }
     if (const char* value = std::getenv("KOPMS_SEAT"); value && value[0] != '\0') {
         options->seat = value;
@@ -152,6 +156,7 @@ bool parse_options(int argc, char** argv, RuntimeOptions* options) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') return false;
             if (std::strcmp(arg, "--drm-device") == 0) {
                 options->drm_device = argv[++i];
+                options->drm_device_explicit = true;
                 options->probe_drm = true;
             } else if (std::strcmp(arg, "--seat") == 0) {
                 options->seat = argv[++i];
@@ -1036,16 +1041,25 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
     request.media_type = KOPAW_MEDIA_VIDEO;
     request.width = width;
     request.height = height;
-    request.format = 0x34325241u;  // AR24 ARGB8888（场景目标为 B8G8R8A8）
+    request.format = g_scene.composite_fourcc();
     request.plane_count = 1;
     request.planes[0].fd = fd;
     request.planes[0].stride = stride;
+    std::string flip_error;
+    std::unique_ptr<kopms::OutputHdrMetadata> hdr;
+    if (g_scene.hdr_output_active()) {
+        KopawColorMetadata color{};
+        const bool has_color = g_scene.last_hdr_color_metadata(&color);
+        hdr = std::make_unique<kopms::OutputHdrMetadata>(
+            kopms::build_output_hdr_metadata(has_color ? &color : nullptr,
+                                             g_display_config));
+    }
     const bool flipped =
         output.present_dmabuf(request, [] {
             failure_count = 0;
             retry_after = std::chrono::steady_clock::time_point{};
             g_scene.complete_direct_present();
-        }, &error);
+        }, &flip_error, hdr ? hdr.get() : nullptr);
     ::close(fd);
     if (!flipped) {
         ++failure_count;
@@ -1054,7 +1068,7 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
         retry_after = std::chrono::steady_clock::now() +
                       std::chrono::milliseconds(backoff_ms);
         KOP_LOG_WARN(kTag, "DRM page-flip 呈现失败（重试退避 %ums）：%s",
-                     backoff_ms, error.c_str());
+                     backoff_ms, flip_error.c_str());
         // commit 成功但 event 超时仍保留 pending framebuffer；完成回调
         // 将在 event 到达后释放场景帧，不能在此重复完成。
         if (!output.page_flip_pending()) g_scene.complete_direct_present();
@@ -1101,6 +1115,18 @@ int main(int argc, char** argv) {
     if (!parse_options(argc, argv, &options)) {
         print_usage(argc > 0 ? argv[0] : nullptr);
         return 2;
+    }
+    if (!options.drm_device_explicit) {
+        std::string drm_error;
+        const std::string selected = kopms::select_default_drm_device(&drm_error);
+        if (!selected.empty()) {
+            options.drm_device = selected;
+            KOP_LOG_INFO(kTag, "自动选择 DRM 显示设备：%s",
+                         options.drm_device.c_str());
+        } else if (!drm_error.empty()) {
+            KOP_LOG_INFO(kTag, "未自动选定 DRM 显示设备（%s），保留 %s",
+                         drm_error.c_str(), options.drm_device.c_str());
+        }
     }
     g_display_config = options.display;
     if (!options.gpu_mode_diagnostic.empty()) {
@@ -1150,15 +1176,27 @@ int main(int argc, char** argv) {
             KOP_LOG_INFO(kTag, "DRM/KMS atomic properties=%s",
                          snapshot.properties.modeset_ready() ? "ready" : "incomplete");
             if (snapshot.selection.valid) {
+                const kopms::DrmKmsConnector* selected = nullptr;
+                for (const auto& connector : snapshot.connectors) {
+                    if (connector.id == snapshot.selection.connector_id) {
+                        selected = &connector;
+                        break;
+                    }
+                }
                 KOP_LOG_INFO(kTag,
                              "DRM/KMS 输出候选：connector=%u encoder=%u crtc=%u "
-                             "primary_plane=%u mode=%s (%ux%u@%uHz)",
+                             "primary_plane=%u mode=%s (%ux%u@%uHz) edid=%zuB "
+                             "HDR10=%s HLG=%s hdr_metadata_prop=%s",
                              snapshot.selection.connector_id, snapshot.selection.encoder_id,
                              snapshot.selection.crtc_id,
                              snapshot.selection.primary_plane_id,
                              snapshot.selection.mode.name.c_str(),
                              snapshot.selection.mode.width, snapshot.selection.mode.height,
-                             snapshot.selection.mode.refresh_hz);
+                             snapshot.selection.mode.refresh_hz,
+                             selected ? selected->edid.size() : 0,
+                             selected && selected->hdr.hdr10 ? "yes" : "no",
+                             selected && selected->hdr.hlg ? "yes" : "no",
+                             snapshot.properties.hdr_metadata_ready() ? "yes" : "no");
             } else {
                 KOP_LOG_WARN(kTag,
                              "DRM/KMS 设备可访问但没有完整输出候选：%s；当前仍使用 nested 输出",
@@ -1386,12 +1424,64 @@ int main(int argc, char** argv) {
             KOP_LOG_WARN(kTag, "scene 呈现窗口创建失败，回退离屏合成");
         }
     }
+    kopms::DisplayConfig scene_display = options.display;
+    if (direct_output.active() && direct_output.snapshot()) {
+        const kopms::DrmKmsSnapshot& snap = *direct_output.snapshot();
+        const kopms::DrmKmsConnector* connector = nullptr;
+        for (const auto& c : snap.connectors) {
+            if (c.id == snap.selection.connector_id) {
+                connector = &c;
+                break;
+            }
+        }
+        kopms::EdidHdrCapabilities connector_hdr{};
+        if (connector) connector_hdr = connector->hdr;
+        const kopms::HdrMode requested_hdr = options.display.hdr;
+        kopms::HdrMode negotiated =
+            kopms::negotiate_hdr_output(requested_hdr, connector_hdr);
+        if (negotiated == kopms::HdrMode::HDR10) {
+            bool plane_supports_ab30 = false;
+            for (const auto& plane : snap.planes) {
+                if (plane.id != snap.selection.primary_plane_id) continue;
+                plane_supports_ab30 =
+                    std::find(plane.formats.begin(), plane.formats.end(),
+                              0x30334241u) != plane.formats.end();
+                break;
+            }
+            if (!snap.properties.hdr_metadata_ready() ||
+                !plane_supports_ab30) {
+                KOP_LOG_INFO(kTag,
+                             "connector/KMS 不满足直出 HDR10 条件"
+                             "（HDR_OUTPUT_METADATA=%s primary_plane_AB30=%s），"
+                             "回退 SDR",
+                             snap.properties.hdr_metadata_ready() ? "yes" : "no",
+                             plane_supports_ab30 ? "yes" : "no");
+                negotiated = kopms::HdrMode::Off;
+            }
+        }
+        if (negotiated != requested_hdr) {
+            KOP_LOG_INFO(kTag,
+                         "connector 不支持请求的 HDR 模式（EDID hdr10=%d hlg=%d），"
+                         "直出回退 SDR",
+                         connector_hdr.hdr10 ? 1 : 0, connector_hdr.hlg ? 1 : 0);
+        }
+        scene_display.hdr = negotiated;
+        g_display_config = scene_display;
+    }
     kopms::VulkanScene::Options scene_options{};
     scene_options.windowed = scene_window != nullptr;
     scene_options.width = options.display.width;
     scene_options.height = options.display.height;
     scene_options.scale = options.display.scale;
-    scene_options.display = options.display;
+    scene_options.display = scene_display;
+    kop::DrmPciIds display_ids;
+    if (kop::read_drm_pci_ids(options.drm_device, &display_ids)) {
+        scene_options.preferred_vendor_id = display_ids.vendor_id;
+        scene_options.preferred_device_id = display_ids.device_id;
+        KOP_LOG_INFO(kTag, "Vulkan 场景优先匹配 DRM 设备 PCI %04x:%04x（%s）",
+                     display_ids.vendor_id, display_ids.device_id,
+                     options.drm_device.c_str());
+    }
     std::string scene_error;
     if (!g_scene.init(scene_options, scene_window, &scene_error)) {
         g_scene.set_release_callback(on_scene_release);

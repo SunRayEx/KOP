@@ -109,12 +109,24 @@ compositor 命令行和环境变量入口：
 KOPMS_COLORSPACE=rec.2020 KOPMS_HDR=hdr10
 ```
 
+未显式指定 `--drm-device`/`KOPMS_DRM_DEVICE` 时，compositor 扫描 `/dev/dri/cardN`
+并选择第一个具备 connected 输出链路的 KMS card（混合显卡上不会固定落到无显示
+输出的 card0）；Vulkan 场景通过 `/sys/class/drm` 的 PCI vendor/device 优先选择
+同卡 GPU。`KOPMS_VULKAN_DEVICE_NAME` 仍可按设备名覆盖。
+
 Vulkan 合成器将输入帧的 transfer/primaries 转换到配置的输出模式；SDR 输出使用
-sRGB OETF，HDR10/auto 使用 PQ 输出路径，HLG 当前作为配置能力标识并在 HDR 输出
-backend 中保留。DCI-P3、WGC、NTSC 和 ACES 的名称与能力可被配置和协商，其中
-当前 Vulkan shader 使用最接近的标准原色矩阵（P3 或 Rec.2020）作为落地映射，
-不会宣称显示器 EDID 已支持这些色域。真实 HDR swapchain metadata、DRM connector
-HDR blob 和 EDID 能力探测仍需在对应 KMS backend 中补齐。
+sRGB OETF，HDR10/auto 使用 PQ 输出路径。DCI-P3、WGC、NTSC 和 ACES 的名称与能力
+可被配置和协商，其中当前 Vulkan shader 使用最接近的标准原色矩阵（P3 或
+Rec.2020）作为落地映射，不会宣称显示器 EDID 已支持这些色域。
+
+DRM 直出读取 connector 的 EDID blob，解析 CTA-861 HDR Static Metadata Data Block
+（PQ/HLG/Static Metadata Type 1），并检查 `HDR_OUTPUT_METADATA` property 与 primary
+plane 的 AB30 支持。全部满足且请求 Auto/HDR10/HLG 时启用 A2B10G10R10/PQ 10-bit
+合成目标，每次 page-flip 提交 `HDR_OUTPUT_METADATA` blob 与 `Colorspace=BT2020_RGB`；
+元数据优先取帧 mastering/CLL side data，缺省使用 Rec.2020/D65 与
+`display.peak_nits`。任一条件缺失时安全回退 8-bit SDR 并恢复 default colorspace。
+当前直出只有 HDR10/PQ 编码路径，HLG 配置也仅在 sink 声明 PQ 时走 HDR10，否则回退
+SDR。窗口 swapchain 路径仍以 surface 报告的格式/色彩空间能力协商 HDR10。
 
 ### 帧色彩契约（KOPAW ABI 5.3 / BUS minor 1.2）
 
@@ -138,10 +150,11 @@ KOPMS Vulkan 场景目前对双平面 NV12/P010 接受 limited/full、BT.601/709
 NCL，以及 center/left/top/topleft 色度位置；unknown 色度位置按 center 处理。
 未知 range/matrix、BT.2020 constant-luminance、bottom/bottom-left 色度位置会
 拒收该原生帧并返回 `FRAME_RELEASE_REJECTED`，生产端随后切换 CPU 路径。传递
-函数、原色和 HDR side data 会原样保留；合成目标是 SDR（sRGB 编码的 8-bit
-UNORM 缓冲），因此片段着色器按帧声明的 transfer 走完整色彩管线：EOTF 线性化
-→（PQ/HLG 时以内容声明峰值为锚做色调映射）→ sRGB OETF 编码。PQ/HLG 帧会
-记录一条告警，说明只做了 SDR 色调映射、不是完整 HDR 输出链。transfer 未声明
+函数、原色和 HDR side data 会原样保留；默认合成目标是 SDR（sRGB 编码的 8-bit
+UNORM 缓冲），片段着色器按帧声明的 transfer 走完整色彩管线：EOTF 线性化 →
+（PQ/HLG 时以内容声明峰值为锚做色调映射）→ sRGB OETF 编码。DRM 直出启用 HDR10
+后目标改为 A2B10G10R10 并以 PQ 输出，应用侧不做色调映射；SDR 目标遇到 PQ/HLG
+帧会记录一次告警，说明只做了 SDR 色调映射、不是完整 HDR 输出链。transfer 未声明
 （UNKNOWN）时整条管线直通，不做任何推断。
 
 compositor 默认发布 `<wayland-socket>.bus`，也可以用 `--bus-socket NAME` 或
@@ -243,11 +256,13 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
   可提交的 atomic output。
 - `DrmKmsSession::test_modeset()` 生成 mode blob 并使用 `DRM_MODE_ATOMIC_TEST_ONLY`；
   `modeset()` 使用 `ALLOW_MODESET`，`disable_output()` 先关闭 CRTC/plane 再释放
-  framebuffer，`page_flip()` 只更新 primary plane 的 `FB_ID`，并通过 `drmHandleEvent()`
-  转发完成回调。
+  framebuffer。`page_flip()` 更新 primary plane 的 `FB_ID`，启用 HDR10 时同时提交
+  `HDR_OUTPUT_METADATA` blob 与 `HDR_OUTPUT_METADATA`/`Colorspace` connector property，
+  并通过 `drmHandleEvent()` 转发完成回调。
 - 所有提交 API 都要求当前 session 已打开、在自己的 fd 上启用 atomic capability 并已
   显式取得 DRM master。它们只由显式 direct-DRM 启动路径调用，默认 nested compositor
-  不会取得 master；本机仍未进行真实 GPU/KMS 验证。
+  不会取得 master；本机未进行真实 page-flip/HDR monitor 验证，仅完成真实 i915
+  资源/属性/EDID 只读探测与离屏 Vulkan 10-bit 合成目标回归。
 
 ## P3-M2.4 物理直出与会话恢复
 

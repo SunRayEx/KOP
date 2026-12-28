@@ -105,7 +105,9 @@ target_include_directories(kopms-wire PUBLIC
 
 add_library(kopms-platform STATIC
     platform/display_config.cpp
+    platform/drm_edid.cpp
     platform/drm_kms.cpp
+    platform/hdr_metadata.cpp
     platform/drm_buffer.cpp
     platform/drm_hotplug.cpp
     platform/drm_output.cpp
@@ -247,6 +249,10 @@ if(BUILD_TESTING)
     add_executable(kopms-drm-output-test tests/drm_output_test.cpp)
     target_link_libraries(kopms-drm-output-test PRIVATE kopms-platform)
     add_test(NAME kopms-drm-output COMMAND kopms-drm-output-test)
+
+    add_executable(kopms-hdr-metadata-test tests/hdr_metadata_test.cpp)
+    target_link_libraries(kopms-hdr-metadata-test PRIVATE kopms-platform)
+    add_test(NAME kopms-hdr-metadata COMMAND kopms-hdr-metadata-test)
 
     add_executable(kopms-bus-test tests/bus_test.cpp)
     target_link_libraries(kopms-bus-test PRIVATE kopms-protocol)

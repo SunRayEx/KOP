@@ -76,4 +76,11 @@ bool validate_display_config(const DisplayConfig& config, std::string* error) {
     }
     return true;
 }
+
+HdrMode negotiate_hdr_output(HdrMode requested,
+                             const EdidHdrCapabilities& capabilities) noexcept {
+    if (requested == HdrMode::Off) return HdrMode::Off;
+    if (!capabilities.hdr10) return HdrMode::Off;
+    return HdrMode::HDR10;
+}
 }  // namespace kopms

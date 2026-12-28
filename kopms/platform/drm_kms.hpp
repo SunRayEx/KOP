@@ -12,7 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "drm_edid.hpp"
+
 namespace kopms {
+
+struct OutputHdrMetadata;
 
 struct DrmKmsMode {
     uint32_t clock = 0;
@@ -43,6 +47,8 @@ struct DrmKmsConnector {
     std::string type_name;
     std::vector<uint32_t> encoder_ids;
     std::vector<DrmKmsMode> modes;
+    std::vector<uint8_t> edid;
+    EdidHdrCapabilities hdr;
 };
 
 struct DrmKmsEncoder {
@@ -86,8 +92,14 @@ struct DrmKmsPropertySet {
     uint32_t plane_src_y = 0;
     uint32_t plane_src_w = 0;
     uint32_t plane_src_h = 0;
+    // 可选 connector HDR property；0 表示驱动/连接器不暴露该 property。
+    uint32_t connector_hdr_output_metadata = 0;
+    uint32_t connector_colorspace = 0;
 
     bool modeset_ready() const noexcept;
+    bool hdr_metadata_ready() const noexcept {
+        return connector_hdr_output_metadata != 0;
+    }
 };
 
 struct DrmKmsSnapshot {
@@ -117,6 +129,10 @@ bool select_output(const DrmKmsSnapshot& snapshot, DrmKmsSelection* selection,
 // does not access a DRM fd and is safe to run in CI without a GPU.
 bool validate_atomic_output(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
                             std::string* error);
+
+// Default DRM card discovery for hybrid/Mesa systems: the first cardN (numeric
+// order) that exposes KMS and a complete connected output path, or empty if none.
+std::string select_default_drm_device(std::string* error = nullptr);
 
 class DrmKmsGuard {
 public:
@@ -157,7 +173,8 @@ public:
                  std::string* error);
     bool disable_output(const DrmKmsSnapshot& snapshot, std::string* error);
     bool page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
-                   std::function<void()> completed, std::string* error);
+                   std::function<void()> completed, std::string* error,
+                   const OutputHdrMetadata* hdr = nullptr);
     bool wait_for_page_flip(int timeout_ms, std::string* error);
     // Dispatch a pending page-flip event from the compositor event loop.
     bool dispatch_page_flip_events(std::string* error);

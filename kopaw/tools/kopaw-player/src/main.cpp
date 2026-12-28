@@ -360,6 +360,13 @@ int main(int argc, char** argv) {
                 }
                 backend->set_hdr_mode(kopaw::parse_hdr_mode(hdr_mode_str, &err));
                 if (!err.empty()) KOP_LOG_WARN(kTag, "%s", err.c_str());
+                uint32_t decoder_vendor = 0, decoder_device = 0;
+                if (vdec->hardware_device_ids(&decoder_vendor, &decoder_device)) {
+                    backend->set_device_preference(decoder_vendor, decoder_device);
+                    KOP_LOG_INFO(kTag,
+                                 "渲染设备优先匹配解码器 PCI %04x:%04x",
+                                 decoder_vendor, decoder_device);
+                }
             }
         }
         if (use_audio) {

@@ -56,10 +56,13 @@ bool create_instance(const std::vector<const char*>& extra_instance_extensions,
 // extra_extensions 由调用方追加（如 swapchain）。
 // prefer_name 非空时，同名设备只要满足全部要求即优先选中：DMA-BUF 导入侧
 // 必须与导出侧同卡（生产链路里合成器与客户端始终同机同卡），这能让双卡
-// 机器上的导入测试确定性地落在同一张卡上。
+// 机器上的导入测试确定性地落在同一张卡上。prefer_vendor_id/device_id 非零时
+// 精确匹配 PCI ID 的设备优先，用于跟随 Mesa/DRM 显示设备选择同卡 GPU。
 bool pick_and_create_device(const std::vector<const char*>& extra_extensions,
                             DeviceContext* ctx, std::string* error,
-                            const std::string& prefer_name = {});
+                            const std::string& prefer_name = {},
+                            uint32_t prefer_vendor_id = 0,
+                            uint32_t prefer_device_id = 0);
 
 // optional_extensions are enabled only when the selected physical device
 // advertises them; they never make device selection fail. The selected names
@@ -69,7 +72,8 @@ bool pick_and_create_device(
     const std::vector<const char*>& optional_extensions,
     std::vector<const char*>* enabled_optional_extensions,
     DeviceContext* ctx, std::string* error,
-    const std::string& prefer_name = {});
+    const std::string& prefer_name = {}, uint32_t prefer_vendor_id = 0,
+    uint32_t prefer_device_id = 0);
 
 uint32_t find_memory_type(VkPhysicalDevice physical, uint32_t type_bits,
                           VkMemoryPropertyFlags props, std::string* error);

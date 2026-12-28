@@ -349,7 +349,8 @@ void DrmDirectOutput::handle_runtime_failure(const std::string& reason) {
 }
 
 bool DrmDirectOutput::present_dmabuf(const DrmDmabufImportRequest& request,
-                                     FlipDoneCallback completed, std::string* error) {
+                                     FlipDoneCallback completed, std::string* error,
+                                     const OutputHdrMetadata* hdr) {
     if (!impl_ || !impl_->drm.is_master() || !impl_->snapshot.selection.valid) {
         set_error(error, "DRM 直出未激活，无法呈现合成结果");
         return false;
@@ -384,7 +385,7 @@ bool DrmDirectOutput::present_dmabuf(const DrmDmabufImportRequest& request,
         if (callback) callback();
     };
     if (!impl_->drm.page_flip(impl_->snapshot, impl_->pending_fb.framebuffer_id,
-                              std::move(on_complete), error)) {
+                              std::move(on_complete), error, hdr)) {
         impl_->pending_completed = {};
         impl_->pending_fb.reset();
         return false;

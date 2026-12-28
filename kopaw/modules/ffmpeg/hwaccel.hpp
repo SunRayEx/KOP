@@ -16,6 +16,9 @@ struct HwAccelConfig {
     AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
     AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
     AvBufferRef device_ref;        // 成功时持有；RAII 释放，无需手工 av_buffer_unref
+    // VAAPI 对应的 DRM 节点 PCI ID；供本地 Vulkan 后端选择同卡导入/呈现设备。
+    uint32_t drm_vendor_id = 0;
+    uint32_t drm_device_id = 0;
 };
 
 // 按环境变量探测指定编解码器可用的硬解后端。

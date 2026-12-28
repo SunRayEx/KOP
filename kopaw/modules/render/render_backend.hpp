@@ -56,6 +56,11 @@ public:
     // 模式静默退化为 SDR。
     virtual void set_hdr_mode(HdrMode /*mode*/) {}
 
+    // 可选：Vulkan 导入/呈现设备优先与给定 PCI vendor/device 同卡。
+    // 必须在 init 之前调用；设备不存在时后端仍可回退到自身的默认选择。
+    virtual void set_device_preference(uint32_t /*vendor_id*/,
+                                       uint32_t /*device_id*/) {}
+
     // 是否支持直接消费外部内存帧（KOPAW_MEMORY_DMABUF）。
     // The mask is negotiated before native output is enabled. Per-frame
     // modifier compatibility remains an import-time check and can trigger the

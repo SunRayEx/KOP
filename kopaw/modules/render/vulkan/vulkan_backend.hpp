@@ -33,6 +33,7 @@ public:
     }
     uint32_t dmabuf_format_mask() const override;
     void set_hdr_mode(HdrMode mode) override;
+    void set_device_preference(uint32_t vendor_id, uint32_t device_id) override;
 
 private:
     static constexpr int kMaxFrames = 2;
@@ -116,6 +117,8 @@ private:
     bool hdr_mode_known_ = false;      // 首帧后已按内容协商过交换链模式
     bool content_hdr_ = false;         // 首帧内容是否为 PQ/HLG
     HdrMode hdr_mode_ = HdrMode::Auto;
+    uint32_t preferred_vendor_id_ = 0;
+    uint32_t preferred_device_id_ = 0;
     VkExtent2D ext_{};
     std::vector<VkImage> sc_imgs_;
     std::vector<VkImageView> sc_views_;

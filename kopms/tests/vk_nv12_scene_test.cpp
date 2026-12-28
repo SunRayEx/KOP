@@ -306,6 +306,8 @@ int main() {
     opts.windowed = false;
     opts.width = kW;
     opts.height = kH;
+    opts.display.width = kW;
+    opts.display.height = kH;
     if (scene.init(opts, nullptr, &reason)) {
         return fail(("scene init: " + reason).c_str());
     }
@@ -567,6 +569,57 @@ int main() {
     if (released != expected_releases)
         return fail("release callback not fired for every submitted frame");
     ::close(target_fd);
+
+    // ---- DRM 直出 HDR10：10-bit 合成目标 + 导出的 fourcc/生命周期 ----
+    {
+        kopms::VulkanScene hdr_scene;
+        kopms::VulkanScene::Options hdr_opts{};
+        hdr_opts.windowed = false;
+        hdr_opts.width = kW;
+        hdr_opts.height = kH;
+        hdr_opts.display.width = kW;
+        hdr_opts.display.height = kH;
+        hdr_opts.display.hdr = kopms::HdrMode::HDR10;
+        hdr_scene.set_direct_mode(true);
+        if (hdr_scene.init(hdr_opts, nullptr, &reason)) {
+            return fail(("HDR direct scene init: " + reason).c_str());
+        }
+        uint32_t hdr_released = 0;
+        hdr_scene.set_release_callback(
+            [&](uint64_t, uint64_t, uint32_t) { ++hdr_released; });
+        request.session_id = 3;
+        request.frame_id = 3;
+        if (!hdr_scene.submit(3, request, &reason)) {
+            return fail(("HDR direct submit: " + reason).c_str());
+        }
+        hdr_scene.render({{3, 0, {0, 0, kW, kH}, false}}, &reason);
+        int hdr_fd = -1;
+        uint32_t hdr_stride = 0, hdr_w = 0, hdr_h = 0;
+        if (!hdr_scene.export_composite_dmabuf(&hdr_fd, &hdr_stride, &hdr_w,
+                                               &hdr_h, &reason)) {
+            return fail(("HDR direct export: " + reason).c_str());
+        }
+        const bool hdr_active = hdr_scene.hdr_output_active();
+        const uint32_t expected_fourcc = hdr_active ? 0x30334241u : 0x34325241u;
+        if (hdr_scene.composite_fourcc() != expected_fourcc ||
+            hdr_w != kW || hdr_h != kH || hdr_stride == 0 || hdr_fd < 0) {
+            return fail("HDR direct export metadata/fourcc mismatch");
+        }
+        if (!hdr_active) {
+            std::fprintf(stdout,
+                         "vk nv12 scene: HDR10 direct target unavailable, "
+                         "SDR fallback verified\n");
+        } else {
+            std::fprintf(stdout,
+                         "vk nv12 scene: HDR10 direct target AB30 stride=%u\n",
+                         hdr_stride);
+        }
+        ::close(hdr_fd);
+        hdr_scene.complete_direct_present();
+        if (hdr_released != 1) return fail("HDR direct release callback count");
+        hdr_scene.shutdown();
+    }
+
     ::close(nv12_fd);
     vkUnmapMemory(producer.device, smem);
     vkFreeMemory(producer.device, smem, nullptr);

@@ -15,6 +15,8 @@
 
 namespace kopms {
 
+struct OutputHdrMetadata;
+
 enum class DrmOutputState {
     Stopped,
     Starting,
@@ -57,7 +59,8 @@ public:
     // 并同步等待 flip 完成事件后调用 completed。上一帧 FB 在新 flip 前释放。
     // request 的平面/fence fd 由调用方持有，本调用不关闭。
     bool present_dmabuf(const DrmDmabufImportRequest& request,
-                        FlipDoneCallback completed, std::string* error);
+                        FlipDoneCallback completed, std::string* error,
+                        const OutputHdrMetadata* hdr = nullptr);
 
     DrmOutputState state() const noexcept;
     bool active() const noexcept;

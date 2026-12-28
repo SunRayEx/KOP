@@ -33,8 +33,11 @@ KOPAW 仍是系统的第一优先级。
 - `--probe-drm` 会枚举 connector/encoder/CRTC/primary plane，并报告 atomic/universal-plane
   能力；它不会取得 DRM master、执行 modeset 或提交 page-flip。`--enable-input` 只绑定
   seat 并排空事件，不注入输入。
-- 资源发现采用值快照和纯选择算法；没有权限、没有 DRM 节点或没有完整输出链路时，
-  compositor 保持 nested 输出并记录原因。
+- 资源发现采用值快照和纯选择算法；未显式指定 `--drm-device`/`KOPMS_DRM_DEVICE` 时
+  自动扫描 `/dev/dri/cardN` 并选择第一个具备 connected 输出链路的 KMS card，混合显卡
+  环境不再固定落到无输出的 card0；Vulkan 场景按 `/sys/class/drm` PCI vendor/device
+  优先选择同卡 GPU。没有权限、没有 DRM 节点或没有完整输出链路时，compositor 保持
+  nested 输出并记录原因。
 - `platform/drm_buffer.*` 提供显式 DRM session、DMA-BUF `PRIME_FD_TO_HANDLE`、
   `DRM framebuffer` RAII、modifier 校验和 acquire fence 等待；M3 起
   `DrmDirectOutput::present_dmabuf()` 用它把 Vulkan 场景的合成结果 AddFB2 并执行
@@ -68,7 +71,12 @@ KOPAW ABI 5.3 的 `KopawColorMetadata` 会随 `KopawFrame`、
 Vulkan 场景支持 limited/full、BT.601/709/2020 NCL 和 center/left/top/topleft
 色度位置；unknown 色度位置按 center 处理。unknown range/matrix、BT.2020
 constant-luminance、bottom/bottom-left 色度位置会拒收原生帧。transfer、primaries
-和 HDR 数据目前只透传/记录；合成目标仍是 SDR，没有 HDR swapchain 或 tone mapping。
+与 HDR side data 进入统一色彩管线：SDR 目标按声明 transfer 做 EOTF/色调映射/sRGB；
+DRM 直出解析 connector EDID 的 CTA-861 HDR 能力，并在 EDID 声明 PQ、
+`HDR_OUTPUT_METADATA` property 与 primary-plane AB30 均满足时启用 10-bit
+A2B10G10R10 HDR10/PQ 合成目标和 page-flip metadata blob（缺省 Rec.2020/D65 +
+`display.peak_nits`，有 mastering/CLL side data 时优先使用）。条件不足回退 SDR；
+当前直出仅实现 HDR10/PQ 编码，HLG 配置在 sink 支持 PQ 时按 HDR10 输出，否则回退。
 
 ## DMA-BUF 能力协商与回退
 
@@ -83,8 +91,9 @@ DRM modifier 和 `vkGetMemoryFdPropertiesKHR` 检查）与 KOPMS-S 的协商结�
 关闭解码器 native output，后续帧自动走 CPU。KOPMS 场景拒绝 BUS 原生帧时回送
 `FRAME_RELEASE_REJECTED`，`KopmsSinkNode` 观察到后执行同一回退；回压拒收则是
 `FRAME_RELEASE_DROPPED`。VAAPI exporter 当前只覆盖 NV12/P010，其他表面格式按
-CPU 路径处理；CUDA/CUVID 不伪造 DMA-BUF exporter，原生导出仍需要 CUDA-EGL/
-DMA-BUF interop，暂时使用软拷贝。
+CPU 路径处理。KOPAW 与 KOPMS 均按 DRM 节点 PCI ID 自动优先同卡 Vulkan GPU；
+CUDA 原生导出仅在 NVIDIA 同卡路径可用（`KOPAW_HAVE_CUDA`，显存内一次拷贝），
+VAAPI/CUDA 与跨厂商消费方之间不宣称零拷贝。
 
 ## 本地验证
 
@@ -121,6 +130,7 @@ KOPMS-C 协议探测与 M3/M4 自测：
 ./build/relwithdebinfo/kopms/kopms-bus-test
 ./build/relwithdebinfo/kopms/kopms-m34-protocol-test
 ./build/relwithdebinfo/kopms/kopms-vk-dmabuf-test   # 无 Vulkan DMA-BUF 时跳过
-./build/relwithdebinfo/kopms/kopms-vk-nv12-scene-test # NV12 导入/合成/回读，无能力时跳过
+./build/relwithdebinfo/kopms/kopms-vk-nv12-scene-test # NV12 导入/合成 + HDR10 直出目标
+./build/relwithdebinfo/kopms/kopms-hdr-metadata-test  # EDID HDR 解析/回退/KMS 元数据
 ./build/relwithdebinfo/kopms/kopms-dmabuf-bench     # 零拷贝基准（JSON）
 ```

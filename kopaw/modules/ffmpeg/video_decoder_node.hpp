@@ -57,6 +57,8 @@ public:
     // 当前硬解后端是否有原生 DMA-BUF 导出器（构建期可选：VAAPI 需 libva，
     // CUDA 需 CUDA driver API 头文件）。驱动能力在首次导出时探测。
     bool native_dmabuf_export_supported() const;
+    // 解码设备对应的 PCI vendor/device（VAAPI 可用时）；未识别返回 false。
+    bool hardware_device_ids(uint32_t* vendor_id, uint32_t* device_id) const;
 
     int32_t send_impl(KopawFrame* f);
 

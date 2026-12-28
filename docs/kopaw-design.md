@@ -111,8 +111,10 @@ KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现�
 - Vulkan 后端导入（`vulkan_backend.cpp::import_yuv`）：external memory fd 导入
   （对导入 fd 做 `F_DUPFD_CLOEXEC`，避免与帧 release 的关闭双重 close）、
   DRM modifier 显式布局、整图 YCbCr 视图和每帧导入；槽位复用时经 inflight
-  fence 保证旧导入的 GPU 使用结束后销毁。转换对象采用有限范围
-  BT.709（≥720 行）/BT.601，固定功能输出 RGB 后与 CPU RGBA 复用 `quad.frag`；
+  fence 保证旧导入的 GPU 使用结束后销毁。转换对象按帧色彩元数据选择
+  BT.601/709/2020 NCL 与 full/limited range，固定功能输出 RGB 后与 CPU RGBA
+  复用 `quad.frag`；混合显卡上播放器通过 VAAPI render node 的 PCI ID 自动优先
+  选择同卡 Vulkan 设备（KOPMS 同理跟随选中的带 connected 输出的 KMS card）；
 - player `--zero-copy on|off|auto`（默认 auto）：仅在 Vulkan 本地渲染直连
   或 KOPMS 直通（无滤镜/插件节点）时请求原生输出；`KOPAW_ZERO_COPY=0` 强制关闭。
   VAAPI 导出失败后解码器永久回退 `av_hwframe_transfer_data` 软拷贝路径；
@@ -262,7 +264,9 @@ CUDA 导出回归：`ctest --test-dir build/relwithdebinfo -R '^kopaw-cuda-expor
 解码链路，导出结果与 `av_hwframe_transfer_data` 拉回的同一帧比对。
 该测试模拟驱动能力以覆盖格式独立性、modifier 查询、过滤回退、描述符计数和
 非法帧布局；真实硬解验证使用
-`KOPAW_HWACCEL=vaapi KOPAW_VK_VALIDATION=1 ./build/relwithdebinfo/kopaw/kopaw-player <vaapi-h264-or-hevc-media> --backend vulkan --zero-copy on --no-audio --duration 5`。
+`KOPAW_HWACCEL=vaapi ./build/relwithdebinfo/kopaw/kopaw-player <h264-or-hevc-media> --backend vulkan --zero-copy on --no-audio --duration 5`。
+在 Intel Iris Xe Mesa iHD + Mesa Vulkan 环境，默认自动选择同卡设备后该路径
+已实测走通（无需 `KOPAW_VK_DEVICE`）；`KOPAW_VK_VALIDATION=1` 可用于本地校验层检查。
 
 ## 5. 停止与生命周期
 
@@ -279,7 +283,9 @@ CUDA 导出回归：`ctest --test-dir build/relwithdebinfo -R '^kopaw-cuda-expor
   `recv_port` 依旧可用；tee 广播保持不变；
 - 帧池对解码输出生效；demuxer 包帧仍为每包分配（体积小）；
 - VAAPI 硬解表面可原生导出单对象 NV12/P010 DMA-BUF，直通本地 Vulkan 或
-  KOPMS BUS；导出失败会回退软拷贝，本地 Vulkan 导入失败后也会在下一帧切回 CPU 路径；
+  KOPMS BUS；混合显卡/Mesa 环境按 DRM PCI ID 自动选择同卡 Vulkan 设备。导出失败
+  会回退软拷贝，本地 Vulkan 导入失败后也会在下一帧切回 CPU 路径；跨厂商零拷贝
+  仍不支持；
 - 帧携带 range/matrix/transfer/primaries/HDR 元数据，渲染时按声明的传递函数
   走完整色彩管线（EOTF→色调映射→sRGB）；不再按高度猜矩阵；
 - CUDA 原生导出覆盖 NV12/P010：一次显存内拷贝，消费方须与解码同一块 NVIDIA

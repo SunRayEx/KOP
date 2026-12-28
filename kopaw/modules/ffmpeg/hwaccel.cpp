@@ -1,14 +1,41 @@
 #include "hwaccel.hpp"
 
+#include <dirent.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "kop/drm_device.hpp"
 #include "kop/log.h"
 
 namespace kopaw {
 
 static const char* kTag = "hwaccel";
+
+// FFmpeg 的 VAAPI 默认会按编号探测 /dev/dri/renderD*；这里显式选编号最小的
+// 可用 render node，以便把该节点的 PCI ID 交给 Vulkan 后端做同卡选择。
+std::string first_vaapi_render_node() {
+    DIR* dir = opendir("/dev/dri");
+    if (!dir) return {};
+    std::vector<std::string> nodes;
+    while (dirent* entry = readdir(dir)) {
+        if (std::strncmp(entry->d_name, "renderD", 7) != 0) continue;
+        const std::string path = std::string("/dev/dri/") + entry->d_name;
+        if (access(path.c_str(), R_OK | W_OK) != 0) continue;
+        nodes.emplace_back(entry->d_name);
+    }
+    closedir(dir);
+    std::sort(nodes.begin(), nodes.end(),
+              [](const std::string& a, const std::string& b) {
+                  return std::strtol(a.c_str() + 7, nullptr, 10) <
+                         std::strtol(b.c_str() + 7, nullptr, 10);
+              });
+    return nodes.empty() ? std::string{} : "/dev/dri/" + nodes.front();
+}
 
 static bool try_device_type(AVCodecID codec_id, AVHWDeviceType type, HwAccelConfig* out) {
     // 1) 解码器是否支持该 hw 像素格式（经 avcodec_get_hw_config）。
@@ -34,9 +61,14 @@ static bool try_device_type(AVCodecID codec_id, AVHWDeviceType type, HwAccelConf
 
     // 2) 创建 hw device（VAAPI 可通过 render node 覆盖默认设备；CUDA 使用
     // 空 device 字符串，让 FFmpeg 选择默认 CUDA device）。
+    std::string selected_device;
     const char* device = nullptr;
     if (type == AV_HWDEVICE_TYPE_VAAPI) {
-        device = std::getenv("KOPAW_VAAPI_DEVICE");
+        const char* override_device = std::getenv("KOPAW_VAAPI_DEVICE");
+        selected_device = override_device && override_device[0]
+                              ? override_device
+                              : first_vaapi_render_node();
+        if (!selected_device.empty()) device = selected_device.c_str();
     } else if (type == AV_HWDEVICE_TYPE_CUDA) {
         // FFmpeg accepts a CUDA device index/name here. This makes multi-GPU
         // CUVID deployments deterministic without changing the public API.
@@ -59,6 +91,13 @@ static bool try_device_type(AVCodecID codec_id, AVHWDeviceType type, HwAccelConf
     out->type = type;
     out->hw_pix_fmt = hw_fmt;
     out->device_ref = AvBufferRef(dev);
+    if (type == AV_HWDEVICE_TYPE_VAAPI && device) {
+        kop::DrmPciIds ids;
+        if (kop::read_drm_pci_ids(device, &ids)) {
+            out->drm_vendor_id = ids.vendor_id;
+            out->drm_device_id = ids.device_id;
+        }
+    }
     return true;
 }
 

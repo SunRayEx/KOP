@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <poll.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -16,6 +18,7 @@
 #endif
 
 #include "kop/log.h"
+#include "hdr_metadata.hpp"
 
 namespace kopms {
 
@@ -152,11 +155,46 @@ uint32_t property_id(int fd, uint32_t object_id, uint32_t object_type,
     return result;
 }
 
+void read_connector_edid(int fd, uint32_t connector_id, DrmKmsConnector* connector) {
+    if (!connector) return;
+    drmModeObjectPropertiesPtr properties =
+        drmModeObjectGetProperties(fd, connector_id, DRM_MODE_OBJECT_CONNECTOR);
+    if (!properties) return;
+    for (uint32_t i = 0; i < properties->count_props; ++i) {
+        drmModePropertyPtr property =
+            drmModeGetProperty(fd, properties->props[i]);
+        if (!property) continue;
+        const bool is_edid = std::strcmp(property->name, "EDID") == 0;
+        drmModeFreeProperty(property);
+        if (!is_edid) continue;
+        drmModePropertyBlobPtr blob =
+            drmModeGetPropertyBlob(fd, static_cast<uint32_t>(properties->prop_values[i]));
+        if (blob && blob->data && blob->length > 0 && blob->length <= 32 * 1024) {
+            const auto* bytes = static_cast<const uint8_t*>(blob->data);
+            connector->edid.assign(bytes, bytes + blob->length);
+            EdidHdrCapabilities caps;
+            if (parse_edid_hdr_capabilities(connector->edid.data(),
+                                            connector->edid.size(), &caps)) {
+                connector->hdr = caps;
+            }
+        }
+        if (blob) drmModeFreePropertyBlob(blob);
+        break;
+    }
+    drmModeFreeObjectProperties(properties);
+}
+
 DrmKmsPropertySet read_atomic_properties(int fd, const DrmKmsSnapshot& snapshot) {
     DrmKmsPropertySet properties;
     if (!snapshot.selection.valid) return properties;
     properties.connector_crtc_id = property_id(
         fd, snapshot.selection.connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+    properties.connector_hdr_output_metadata = property_id(
+        fd, snapshot.selection.connector_id, DRM_MODE_OBJECT_CONNECTOR,
+        "HDR_OUTPUT_METADATA");
+    properties.connector_colorspace = property_id(
+        fd, snapshot.selection.connector_id, DRM_MODE_OBJECT_CONNECTOR,
+        "Colorspace");
     properties.crtc_active =
         property_id(fd, snapshot.selection.crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
     properties.crtc_mode_id =
@@ -278,6 +316,7 @@ bool discover_on_fd(int fd, const std::string& device, bool writable,
             mode_copy.name = mode.name;
             copy.modes.push_back(std::move(mode_copy));
         }
+        read_connector_edid(fd, copy.id, &copy);
         snapshot->connectors.push_back(std::move(copy));
         drmModeFreeConnector(connector);
     }
@@ -414,6 +453,10 @@ bool commit_modeset(int fd, const DrmKmsSnapshot& snapshot, uint32_t framebuffer
                  add_atomic_property(request, selection.primary_plane_id,
                                      properties.plane_src_h,
                                      static_cast<uint64_t>(framebuffer_height) << 16, error);
+    if (valid && properties.connector_colorspace != 0) {
+        valid = add_atomic_property(request, selection.connector_id,
+                                    properties.connector_colorspace, 0, error);
+    }
     int result = valid ? drmModeAtomicCommit(fd, request, flags, nullptr) : -1;
     drmModeAtomicFree(request);
     drmModeDestroyPropertyBlob(fd, mode_blob);
@@ -583,6 +626,44 @@ bool DrmKmsGuard::discover_fd(int fd, DrmKmsSnapshot* snapshot,
     }
     return discover_on_fd(fd, device_, true, snapshot, error);
 #endif
+}
+
+// 扫描 /dev/dri/cardN（数值序），返回第一个具备完整 connected 输出链路的
+// KMS 设备。混合显卡机器上 card0 可能是有显示控制器但没有已连接输出或
+// 驱动不提供 KMS 的独显；直接沿用 card0 会让直出与 Mesa 显示路径失效。
+std::string select_default_drm_device(std::string* error) {
+    DIR* dir = opendir("/dev/dri");
+    if (!dir) {
+        if (error) *error = "无法打开 /dev/dri";
+        return {};
+    }
+    std::vector<std::string> cards;
+    while (dirent* entry = readdir(dir)) {
+        if (std::strncmp(entry->d_name, "card", 4) != 0) continue;
+        const char* suffix = entry->d_name + 4;
+        if (*suffix == '\0') continue;
+        char* end = nullptr;
+        (void)std::strtoul(suffix, &end, 10);
+        if (!end || *end != '\0') continue;
+        cards.emplace_back(entry->d_name);
+    }
+    closedir(dir);
+    std::sort(cards.begin(), cards.end(),
+              [](const std::string& a, const std::string& b) {
+                  return std::strtoul(a.c_str() + 4, nullptr, 10) <
+                         std::strtoul(b.c_str() + 4, nullptr, 10);
+              });
+    for (const std::string& card : cards) {
+        const std::string path = "/dev/dri/" + card;
+        DrmKmsGuard guard(path);
+        DrmKmsSnapshot snapshot;
+        std::string reason;
+        if (!guard.discover(&snapshot, &reason)) continue;
+        if (snapshot.kms && snapshot.selection.valid) return path;
+    }
+    if (error) *error = cards.empty() ? "/dev/dri 中没有 cardN 节点"
+                                      : "没有具备完整输出链路的 KMS card";
+    return {};
 }
 
 bool DrmKmsGuard::probe(std::string* error) const {
@@ -757,7 +838,8 @@ bool DrmKmsSession::disable_output(const DrmKmsSnapshot& snapshot, std::string* 
 }
 
 bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
-                              std::function<void()> completed, std::string* error) {
+                              std::function<void()> completed, std::string* error,
+                              const OutputHdrMetadata* hdr) {
     if (fd_ < 0) {
         if (error) *error = "DRM session 尚未打开";
         return false;
@@ -775,20 +857,66 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
         return false;
     }
     if (!validate_atomic_output(snapshot, framebuffer_id, error)) return false;
+    if (hdr && snapshot.properties.connector_hdr_output_metadata == 0) {
+        if (error) *error = "DRM connector 未暴露 HDR_OUTPUT_METADATA";
+        return false;
+    }
 #ifndef KOPMS_HAVE_LIBDRM
     (void)snapshot;
     (void)framebuffer_id;
     (void)completed;
+    (void)hdr;
     return false;
 #else
+    uint32_t hdr_blob = 0;
+    if (hdr) {
+        hdr_output_metadata metadata{};
+        metadata.metadata_type = 0;  // HDMI_STATIC_METADATA_TYPE1
+        metadata.hdmi_metadata_type1.metadata_type = 0;
+        metadata.hdmi_metadata_type1.eotf = 2;  // HDMI_EOTF_SMPTE_ST2084
+        for (size_t i = 0; i < 3; ++i) {
+            metadata.hdmi_metadata_type1.display_primaries[i].x =
+                hdr->display_primaries_x[i];
+            metadata.hdmi_metadata_type1.display_primaries[i].y =
+                hdr->display_primaries_y[i];
+        }
+        metadata.hdmi_metadata_type1.white_point.x = hdr->white_point_x;
+        metadata.hdmi_metadata_type1.white_point.y = hdr->white_point_y;
+        metadata.hdmi_metadata_type1.max_display_mastering_luminance =
+            hdr->max_display_mastering_luminance;
+        metadata.hdmi_metadata_type1.min_display_mastering_luminance =
+            hdr->min_display_mastering_luminance;
+        metadata.hdmi_metadata_type1.max_cll = hdr->max_cll;
+        metadata.hdmi_metadata_type1.max_fall = hdr->max_fall;
+        if (drmModeCreatePropertyBlob(fd_, &metadata, sizeof(metadata), &hdr_blob) < 0) {
+            set_error(error, "创建 HDR metadata blob 失败: ");
+            return false;
+        }
+    }
     drmModeAtomicReqPtr request = drmModeAtomicAlloc();
     if (!request) {
+        if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
         if (error) *error = "分配 page-flip atomic request 失败";
         return false;
     }
-    if (!add_atomic_property(request, snapshot.selection.primary_plane_id,
-                             snapshot.properties.plane_fb_id, framebuffer_id, error)) {
+    bool valid = add_atomic_property(request, snapshot.selection.primary_plane_id,
+                                     snapshot.properties.plane_fb_id, framebuffer_id, error);
+    // "Colorspace" enum value 9 is DRM_MODE_COLORIMETRY_BT2020_RGB; 0 is
+    // default SDR. Keep it in sync with metadata so SDR fallback is not stuck
+    // on the BT.2020 colorspace after an HDR frame.
+    if (valid && snapshot.properties.connector_colorspace != 0) {
+        valid = add_atomic_property(request, snapshot.selection.connector_id,
+                                    snapshot.properties.connector_colorspace,
+                                    hdr ? 9 : 0, error);
+    }
+    if (valid && hdr) {
+        valid = add_atomic_property(request, snapshot.selection.connector_id,
+                                    snapshot.properties.connector_hdr_output_metadata,
+                                    hdr_blob, error);
+    }
+    if (!valid) {
         drmModeAtomicFree(request);
+        if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
         return false;
     }
 
@@ -797,6 +925,7 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
     const int result = drmModeAtomicCommit(
         fd_, request, DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, this);
     drmModeAtomicFree(request);
+    if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
     if (result < 0) {
         page_flip_pending_ = false;
         page_flip_handler_ = {};

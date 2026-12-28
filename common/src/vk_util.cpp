@@ -42,7 +42,8 @@ bool pick_and_create_device(
     const std::vector<const char*>& extra_extensions,
     const std::vector<const char*>& optional_extensions,
     std::vector<const char*>* enabled_optional_extensions,
-    DeviceContext* ctx, std::string* error, const std::string& prefer_name) {
+    DeviceContext* ctx, std::string* error, const std::string& prefer_name,
+    uint32_t prefer_vendor_id, uint32_t prefer_device_id) {
     if (!ctx || ctx->instance == VK_NULL_HANDLE) {
         if (error) *error = "device selection requires an instance";
         return false;
@@ -112,11 +113,15 @@ bool pick_and_create_device(
         // 同卡优先（导入侧与导出侧必须同一张物理卡），其次离散 > 集成 > 其它。
         const bool preferred =
             !prefer_name.empty() && props.deviceName == prefer_name;
+        const bool matched_pci =
+            prefer_vendor_id != 0 && props.vendorID == prefer_vendor_id &&
+            (prefer_device_id == 0 || props.deviceID == prefer_device_id);
         const int base = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1000
                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
                               ? 500
                               : 100;
-        const int score = preferred ? base + 10000 : base;
+        const int score = base + (preferred ? 10000 : 0) +
+                          (matched_pci ? 20000 : 0);
         if (score > best_score) {
             best_score = score;
             best = candidate;
@@ -206,9 +211,12 @@ bool pick_and_create_device(
 
 bool pick_and_create_device(const std::vector<const char*>& extra_extensions,
                             DeviceContext* ctx, std::string* error,
-                            const std::string& prefer_name) {
+                            const std::string& prefer_name,
+                            uint32_t prefer_vendor_id,
+                            uint32_t prefer_device_id) {
     return pick_and_create_device(extra_extensions, {}, nullptr, ctx, error,
-                                  prefer_name);
+                                  prefer_name, prefer_vendor_id,
+                                  prefer_device_id);
 }
 
 uint32_t find_memory_type(VkPhysicalDevice physical, uint32_t type_bits,

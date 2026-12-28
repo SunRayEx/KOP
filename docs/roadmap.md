@@ -127,8 +127,18 @@
       RTC/RDP 适配器需 DTLS-SRTP/ICE 栈，离线环境不可引入
 - [x] KOPMS 显示输出配置接口：支持高分辨率、缩放、HDR 模式及 sRGB、DCI-P3、
       WGC、Rec.709、Rec.2020、NTSC、Display-P3、ACES 色域名称和输出映射配置；
-      window/Vulkan 路径已完成 HDR10 swapchain、可选 HDR metadata 与 SDR 回退，真实
-      EDID/DRM connector blob 能力探测和物理 KMS 直出仍待 KMS backend
+      window/Vulkan 路径已完成 HDR10 swapchain、可选 HDR metadata 与 SDR 回退。
+      KMS backend 已补齐 connector EDID/CTA-861 HDR Static Metadata 解析、混合显卡
+      自动选择带 connected 输出的 DRM card，以及直出 HDR10 能力协商（EDID PQ、
+      `HDR_OUTPUT_METADATA` property、primary plane AB30、Vulkan 10-bit 目标）。
+      直出合成目标支持 A2B10G10R10/PQ 并按帧构造 KMS metadata blob（无 side data
+      时使用 Rec.2020/D65/display.peak_nits 默认值）；任一条件不满足回退 SDR。
+      `kopms-hdr-metadata` 与扩展后的 `kopms-vk-nv12-scene` 覆盖 EDID/回退/元数据
+      和 10-bit 直出目标，真实 HDR 显示器上的 page-flip 验证仍待具备条件的设备
+- [x] Mesa/混合显卡同卡零拷贝：VAAPI render node 的 DRM PCI ID 传入播放器 Vulkan
+  后端优先选择同卡 GPU；KOPMS 自动选中第一个具备 connected 输出链路的 KMS card
+  并选择同 PCI ID 的 Vulkan 设备。Intel Iris Xe Mesa iHD + Mesa Vulkan 实测
+  VAAPI H.264 零拷贝播放及 `--kopms-bus` 181 帧提交 0 丢弃/拒绝
 - [x] 硬解零拷贝跨后端：CUDA（NVDEC）原生导出已实现——同卡 Vulkan 分配
   `OPAQUE_FD|DMA_BUF` 双句柄的 LINEAR NV12/P010 显存，CUDA 导入后设备内
   拷贝（不经系统内存），消费方经 DMA-BUF 导入。要求消费方与解码同一块
@@ -152,5 +162,7 @@
       HDR10 输出统一到绝对亮度 cd/m² 后过原色矩阵（BT.709/Display-P3→Rec.2020，
       从色度坐标推导验证）再 ST.2084 PQ 编码，应用侧不做色调映射
 - [ ] KOPMS DRM 直出的合成结果 page-flip 真机验证（vkms / logind 环境）；
-  已完成 DRM fd 接入 Wayland event loop、pending framebuffer 生命周期隔离，
-  待在真实 KMS 环境验证 format/modifier/stride 与 page-flip event。
+  已完成 DRM fd 接入 Wayland event loop、pending framebuffer 生命周期隔离、
+  默认 KMS card 扫描、10-bit HDR 合成目标与 `HDR_OUTPUT_METADATA`/Colorspace
+  page-flip 属性提交；仍需在真实 KMS 环境验证 format/modifier/stride、page-flip
+  event 以及 HDR monitor 的实际呈现。

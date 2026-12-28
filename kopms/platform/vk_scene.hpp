@@ -77,6 +77,9 @@ public:
         float scale = 1.0f;     // logical → output pixel scale
         int fence_timeout_ms = 100;  // acquire fence 有界等待
         DisplayConfig display{};     // output color/HDR/resolution contract
+        // 可选：优先选择与 DRM/KMS 显示设备同 PCI ID 的 Vulkan GPU。
+        uint32_t preferred_vendor_id = 0;
+        uint32_t preferred_device_id = 0;
     };
 
     VulkanScene();
@@ -108,6 +111,12 @@ public:
     // complete_direct_present() 释放（M3：flip 完成前不释放帧）。
     void set_direct_mode(bool enabled) { direct_mode_ = enabled; }
     bool direct_mode() const { return direct_mode_; }
+    // 当前合成目标是否实际使用 HDR10/PQ（10-bit）格式。
+    bool hdr_output_active() const;
+    // 直出合成结果对应的 DRM fourcc（AB30 HDR10 / AR24 SDR）。
+    uint32_t composite_fourcc() const;
+    // 最近一次 HDR 直出绘制使用的帧色彩元数据（用于生成 KMS side data）。
+    bool last_hdr_color_metadata(KopawColorMetadata* out) const;
 
     // DRM 直出：把当前合成结果导出为线性 DMA-BUF（由调用方 AddFB2 +
     // page_flip；flip 完成前不得释放场景窗口持有的帧）。

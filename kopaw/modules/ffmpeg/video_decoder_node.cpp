@@ -48,6 +48,17 @@ bool VideoDecoderNode::native_dmabuf_export_supported() const {
     return false;
 }
 
+bool VideoDecoderNode::hardware_device_ids(uint32_t* vendor_id,
+                                           uint32_t* device_id) const {
+    if (!hw_active_ || vendor_id == nullptr || device_id == nullptr ||
+        hw_.drm_vendor_id == 0) {
+        return false;
+    }
+    *vendor_id = hw_.drm_vendor_id;
+    *device_id = hw_.drm_device_id;
+    return true;
+}
+
 enum AVPixelFormat VideoDecoderNode::get_hw_format(AVCodecContext* ctx,
                                                    const enum AVPixelFormat* fmts) {
     auto* self = static_cast<VideoDecoderNode*>(ctx->opaque);

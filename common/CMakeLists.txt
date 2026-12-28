@@ -1,5 +1,5 @@
 # KOP 公共库：日志 / 单调时间 / SPSC 环形缓冲 / Vulkan 零拷贝装置
-add_library(kop-common STATIC src/log.cpp src/time.cpp)
+add_library(kop-common STATIC src/log.cpp src/time.cpp src/drm_device.cpp)
 target_include_directories(kop-common PUBLIC ${CMAKE_SOURCE_DIR}/common/include)
 target_link_libraries(kop-common PRIVATE pthread)
 

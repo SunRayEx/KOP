@@ -149,6 +149,12 @@ void VulkanBackend::set_hdr_mode(HdrMode mode) {
     hdr_mode_ = mode;
 }
 
+void VulkanBackend::set_device_preference(uint32_t vendor_id,
+                                          uint32_t device_id) {
+    preferred_vendor_id_ = vendor_id;
+    preferred_device_id_ = device_id;
+}
+
 bool VulkanBackend::create_surface(GLFWwindow* window, std::string* error) {
     return vkfail(glfwCreateWindowSurface(inst_, window, nullptr, &surf_),
                   "glfwCreateWindowSurface", error);
@@ -165,10 +171,13 @@ bool VulkanBackend::pick_physical_device(std::string* error) {
     vkEnumeratePhysicalDevices(inst_, &n, devs.data());
 
     // 离散显卡优先，独显/集显各打分；KOPAW_VK_DEVICE 可按设备名子串过滤
-    // （多 GPU 环境下选择与解码同侧的导入/呈现设备，例如 KOPAW_VK_DEVICE=i915）
+    // （多 GPU 环境下选择与解码同侧的导入/呈现设备，例如 KOPAW_VK_DEVICE=i915）。
+    // 硬件解码器提供 PCI ID 时优先同卡设备，使混合显卡上的 VAAPI 零拷贝
+    // 默认落在 Mesa 解码侧，而不是盲目选独显后回退 CPU。
     const char* want_dev = getenv("KOPAW_VK_DEVICE");
     VkPhysicalDevice best = VK_NULL_HANDLE;
     int best_score = -1;
+    bool matched_preference = false;
     for (VkPhysicalDevice d : devs) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(d, &props);
@@ -202,6 +211,15 @@ bool VulkanBackend::pick_physical_device(std::string* error) {
             props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 1000
             : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 500
                                                                          : 100;
+        const bool preferred =
+            preferred_vendor_id_ != 0 &&
+            props.vendorID == preferred_vendor_id_ &&
+            (preferred_device_id_ == 0 ||
+             props.deviceID == preferred_device_id_);
+        if (preferred) {
+            score += 100000;
+            matched_preference = true;
+        }
         if (score > best_score) {
             best_score = score;
             best = d;
@@ -212,6 +230,12 @@ bool VulkanBackend::pick_physical_device(std::string* error) {
     if (!best) {
         *error = "没有支持图形+呈现队列的物理设备";
         return true;
+    }
+    if (preferred_vendor_id_ != 0 && !matched_preference) {
+        KOP_LOG_WARN(kTag,
+                     "未找到与硬件解码器 PCI %04x:%04x 匹配的 Vulkan 设备，"
+                     "使用默认设备",
+                     preferred_vendor_id_, preferred_device_id_);
     }
     pd_ = best;
     same_queue_ = gq_family_ == pq_family_;

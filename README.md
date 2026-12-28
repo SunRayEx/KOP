@@ -41,7 +41,7 @@ libxkbcommon · CMake + Corrosion。平台：Linux（Wayland/X11 检测）。
 | P3-M4 | KOPMS-Wayland 融合（linux-dmabuf、explicit sync、窗口绑定、多窗口 GPU 合成、帧回压） | ✅ |
 | 输入管线 | 鼠标/键盘事件投递（QWERTY evdev + xkbcommon keymap）+ 持久压测 | ✅ |
 | 应用 SDK | KOP_AppSDK_Interface + KOPAW_Test / KOPMS_Test / KOP_Demo | ✅ |
-| 后续 | 色彩元数据/动态降级、swapchain 流水化、真机 KMS 直出 | ⬜ |
+| 后续 | swapchain 流水化、真机 KMS 直出验证、dmabuf v4 feedback | ⬜ |
 
 ## 快速开始
 
@@ -241,11 +241,16 @@ KOPAW/KOPMS 为可执行程序与动态节点组合，第三方插件通过稳�
 - PortAudio/GLFW/glslang 系统缺失时由 CMake FetchContent 源码构建，首次配置需联网；
 - VAAPI 可导出单对象双平面 NV12/P010 DMA-BUF；CUDA（NVDEC）在装有 CUDA 工具包
   头文件时经同卡 Vulkan 分配 + 设备内拷贝导出同类帧，消费方须与解码在同一块
-  NVIDIA GPU。KOPAW Vulkan 后端以固定功能 `VkSamplerYcbcrConversion` 导入，
-  KOPMS 场景也可经 BUS 直通该类帧。导出失败会回退系统内存；本地 Vulkan 导入
-  失败时当前帧丢弃并通知解码器，后续帧自动重新走 CPU 路径；
+  NVIDIA GPU。KOPAW 播放器按 VAAPI render node 的 PCI ID 自动选择同卡 Vulkan
+  设备，混合显卡/Mesa Intel 环境无需手工指定；KOPMS 自动扫描带 connected 输出的
+  KMS card，并优先选择同 PCI ID 的 Vulkan GPU。KOPAW Vulkan 后端以固定功能
+  `VkSamplerYcbcrConversion` 导入，KOPMS 场景也可经 BUS 直通该类帧。导出失败会
+  回退系统内存；本地 Vulkan 导入失败时当前帧丢弃并通知解码器，后续帧自动重新走
+  CPU 路径；
 - 帧与 BUS 契约携带完整色彩元数据（range/matrix/transfer/primaries/HDR），
   渲染侧按声明的传递函数走 EOTF → 色调映射 → sRGB，不从分辨率推断；
   KOPAW 与 KOPMS 窗口路径支持 HDR10 swapchain、动态 HDR metadata 和 SDR/WCG 回退；
-  跨厂商零拷贝（解码与消费方不在同一块 GPU）、dmabuf v4 feedback 和真机 KMS
-  直出验证仍属后续。
+  KOPMS DRM 直出解析 connector EDID 的 CTA-861 HDR Static Metadata，满足 EDID PQ、
+  KMS `HDR_OUTPUT_METADATA` 与 primary-plane AB30 条件时使用 10-bit HDR10 合成目标
+  并提交 KMS metadata blob，否则安全回退 SDR。跨厂商零拷贝（解码与消费方不在同一块
+  GPU）、dmabuf v4 feedback 和真机 KMS 直出/monitor HDR 验证仍属后续。
