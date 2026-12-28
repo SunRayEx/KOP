@@ -51,6 +51,33 @@ cmake --build --preset relwithdebinfo --target kopnet-sdk-test
 6. 输入/输出持久压测（委托 `kopms-input-soak-test`：鼠标点击/键入字符的
    注入-反馈回路 + fd 泄漏检查）
 
+## Frequrnal system-space handoff
+
+Frequrnal exposes a separate, read-only discovery contract for system-space KOP
+integration. The authoritative ABI is
+`include/frequrnal/kop_service.h` in the Frequrnal checkout; the JSON manifest
+at `docs/kop-service-contract.json` is validated against it by
+`scripts/validate-frequrnal-handoff.py`.
+
+The current contract is v1.0 with `SYS_KOP_INFO` (150). It advertises the
+stable `tools/kop-media` entrypoint, capability-gated service boundaries, and
+FD-based transfer rules. It intentionally does not advertise shared frame/audio
+rings or ring-attach operations before RPC and kernel shared-memory support are
+wired. The validator is host-only and does not require kernel IPC; the guest
+probe is `/bin/kopprobe` in Frequrnal. It resolves the checkout from
+`--frequrnal-root`, then `FREQURNAL_ROOT`, then a `Frequrnal-Base` directory
+beside the KOP checkout.
+
+```bash
+cmake --preset relwithdebinfo -DFREQURNAL_ROOT=/path/to/Frequrnal-Base
+cmake --build --preset relwithdebinfo -j
+ctest --test-dir build/relwithdebinfo -R frequrnal-kop-handoff-validate --output-on-failure
+```
+
+The handoff preserves the existing KOPAW/KOPMS ABI and keeps direct DRM,
+audio-device, and DMA capabilities out of user applications. DMA-BUF handles
+cross process boundaries only through FD protocols such as SCM_RIGHTS.
+
 ## SDK API 速览
 
 ```cpp

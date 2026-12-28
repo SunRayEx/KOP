@@ -169,6 +169,34 @@ Wayland 协议 smoke、**输入/输出持久压测**（40 点击/104 键入 100%
 ./build/relwithdebinfo/kopms/kopms-dmabuf-bench      # JSON 输出
 ```
 
+## Frequrnal system-space handoff
+
+Frequrnal owns the stable `tools/kop-media` entrypoint and the
+`frequrnal.kop.system-service` v1.0 contract. KOP must not shadow that wrapper;
+its validator lives at `scripts/validate-frequrnal-handoff.py` and checks the
+machine-readable JSON manifest plus the fixed-width C ABI header exported by
+Frequrnal.
+
+The validator finds the Frequrnal checkout through `--frequrnal-root`, the
+`FREQURNAL_ROOT` environment variable, or a `Frequrnal-Base` directory beside
+the KOP checkout (`../Frequrnal-Base`, then `../../Frequrnal-Base`). Pin it at
+configure time when it lives elsewhere:
+
+```bash
+cmake --preset relwithdebinfo -DFREQURNAL_ROOT=/path/to/Frequrnal-Base
+cmake --build --preset relwithdebinfo -j
+ctest --test-dir build/relwithdebinfo -R frequrnal-kop-handoff-validate --output-on-failure
+python3 scripts/validate-frequrnal-handoff.py \
+  --frequrnal-root /path/to/Frequrnal-Base
+```
+
+The validator returns `2` with an explanatory message when the Frequrnal root
+is unavailable; CTest treats that code as a skip. The guest-side
+`/bin/kopprobe` test is run from the Frequrnal checkout with
+`bash test_kop_handoff.sh`. This handoff does not change the KOPAW/KOPMS media
+or display ABI: user applications receive no direct DRM, audio-device, or DMA
+capabilities, and cross-process DMA-BUF transfer remains FD-based.
+
 ## 仓库结构
 
 ```

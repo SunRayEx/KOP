@@ -104,6 +104,12 @@
 
 ## 后续
 
+- [x] **Frequrnal 系统空间服务交接 v1.0**：通过独立的固定宽度 C ABI、JSON
+      合同、`SYS_KOP_INFO` 探针和 `/bin/kopprobe` 建立能力/版本发现；KOP
+      侧 `scripts/validate-frequrnal-handoff.py` 校验 ABI 布局、所需 syscall、
+      安全策略与 `tools/kop-media` 入口归属，并接入 CTest。该阶段不改动
+      KOPAW/KOPMS 媒体/显示 ABI，也不在未具备 capability-gated RPC 前宣称
+      共享帧/音频环已可用。
 - [x] **KOPNET 透明远程控制层**（见 docs/kopnet-design.md）：三层模型
       （应用 → Tunnel → ProtocolAdapter → Transport）已落地，隧道多路复用 /
       credit 回压 / SCM_RIGHTS fd 透传 / kopnet-relay（含 --stdio SSH 伙伴模式）/

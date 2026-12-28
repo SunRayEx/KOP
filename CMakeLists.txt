@@ -33,6 +33,22 @@ project(kop VERSION 0.1.0 LANGUAGES C CXX
 set(CPACK_PACKAGE_LICENSE "GPL-3.0-or-later")
 
 include(CTest)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+set(FREQURNAL_ROOT "$ENV{FREQURNAL_ROOT}" CACHE PATH
+    "Frequrnal checkout used by the cross-repository handoff validator
+    (empty: look for a Frequrnal-Base directory beside this source tree)")
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(
+        NAME frequrnal-kop-handoff-validate
+        COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_SOURCE_DIR}/scripts/validate-frequrnal-handoff.py"
+                --frequrnal-root "${FREQURNAL_ROOT}"
+                --kop-root "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(frequrnal-kop-handoff-validate PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        LABELS "handoff;frequrnal"
+        SKIP_RETURN_CODE 2)
+endif()
 install(FILES LICENSE DESTINATION .)
 
 set(CMAKE_CXX_STANDARD 17)
