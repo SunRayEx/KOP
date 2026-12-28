@@ -129,11 +129,17 @@
       WGC、Rec.709、Rec.2020、NTSC、Display-P3、ACES 色域名称和输出映射配置；
       window/Vulkan 路径已完成 HDR10 swapchain、可选 HDR metadata 与 SDR 回退，真实
       EDID/DRM connector blob 能力探测和物理 KMS 直出仍待 KMS backend
-- [ ] 硬解零拷贝跨后端：CUVID（CUDA）原生导出需 EGL/DMA-BUF 互操作；
-  NV12/P010 之外的原生表面格式按需扩展导出器
+- [x] 硬解零拷贝跨后端：CUDA（NVDEC）原生导出已实现——同卡 Vulkan 分配
+  `OPAQUE_FD|DMA_BUF` 双句柄的 LINEAR NV12/P010 显存，CUDA 导入后设备内
+  拷贝（不经系统内存），消费方经 DMA-BUF 导入。要求消费方与解码同一块
+  NVIDIA GPU（实测 Intel 导入 NVIDIA DMA-BUF 触发 device lost，跨厂商不受
+  支持）。GeForce MX450 + 驱动 620 上合成 CUDA 帧导出经同卡 Vulkan 回读
+  逐字节一致（`kopaw-cuda-export`）；该驱动未开放此 GPU 的 NVDEC，真实
+  解码端到端链路待在具备 NVDEC 的环境验证
 - [x] CUDA/CUVID 硬件解码路径：按 FFmpeg codec 配置探测、CUDA device 初始化、
   硬件帧下载与软件转换已实现；外部 NVIDIA RTX 5060 环境实测可用。
-  该验证不代表所有 GPU、codec/profile 均支持，也不包含 CUDA 原生 DMA-BUF 导出
+  该验证不代表所有 GPU、codec/profile 均支持；原生 DMA-BUF 导出见上一条
+- [ ] NV12/P010 之外的原生表面格式按需扩展导出器
 - [x] 播放器本地 Vulkan 导入失败时动态回退 CPU 路径：RenderNode 丢弃失败的
   外部帧并通知 VideoDecoderNode 关闭原生输出，后续帧走系统内存
 - [x] 色彩管线：range/matrix/transfer/primaries/HDR 元数据已纳入帧与 BUS 契约，

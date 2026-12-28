@@ -21,6 +21,7 @@ set(KOPAW_MODULES_SOURCES
 )
 
 set(KOPAW_HAVE_LIBVA_VAL 0)
+set(KOPAW_HAVE_CUDA_VAL 0)
 if(KOPAW_BUILD_VULKAN)
     list(APPEND KOPAW_MODULES_SOURCES
         modules/render/vulkan/vulkan_backend.cpp
@@ -39,6 +40,15 @@ if(KOPAW_BUILD_VULKAN)
     else()
         message(STATUS "未找到 libva：VAAPI 原生 DMA-BUF 导出禁用（硬解回退系统内存路径）")
     endif()
+    # P2 硬解零拷贝：CUDA 解码表面经同卡 Vulkan 分配 + 设备内拷贝导出 DMA-BUF。
+    # 构建期只依赖 CUDA driver API 头文件；libcuda 运行期按需加载。
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND)
+        set(KOPAW_HAVE_CUDA_VAL 1)
+        list(APPEND KOPAW_MODULES_SOURCES modules/ffmpeg/cuda_export.cpp)
+    else()
+        message(STATUS "未找到 CUDA 工具包头文件：CUDA 原生 DMA-BUF 导出禁用（硬解回退系统内存路径）")
+    endif()
 endif()
 
 if(KOPAW_BUILD_OPENGL)
@@ -53,10 +63,15 @@ target_include_directories(kopaw-modules PUBLIC
     ${CMAKE_SOURCE_DIR}/common/include
     ${CMAKE_SOURCE_DIR}/kopaw/abi/include
 )
+if(KOPAW_HAVE_CUDA_VAL)
+    # ffmpeg.hpp 在 KOPAW_HAVE_CUDA 下引入 <cuda.h>；头文件路径随模块传播。
+    target_include_directories(kopaw-modules SYSTEM PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+endif()
 target_compile_definitions(kopaw-modules PUBLIC
     KOPAW_BUILD_VULKAN=$<BOOL:${KOPAW_BUILD_VULKAN}>
     KOPAW_BUILD_OPENGL=$<BOOL:${KOPAW_BUILD_OPENGL}>
     KOPAW_HAVE_LIBVA=${KOPAW_HAVE_LIBVA_VAL}
+    KOPAW_HAVE_CUDA=${KOPAW_HAVE_CUDA_VAL}
     # FFmpeg 头在 C++ 下要求
     __STDC_CONSTANT_MACROS __STDC_LIMIT_MACROS
 )
@@ -184,6 +199,31 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/abi/include
             ${Vulkan_INCLUDE_DIRS})
         add_test(NAME kopaw-vk-ycbcr COMMAND kopaw-vk-ycbcr-test)
+
+        # CUDA 解码表面 → 原生 DMA-BUF 导出：合成 CUDA 帧 → 导出 → 同卡
+        # Vulkan 导入回读逐字节比对（NV12 与 P010）。无 NVIDIA 设备时跳过。
+        if(KOPAW_HAVE_CUDA_VAL)
+            add_executable(kopaw-cuda-export-test
+                tests/cuda_export_test.cpp
+                modules/ffmpeg/cuda_export.cpp
+                modules/ffmpeg/color_metadata.cpp)
+            target_include_directories(kopaw-cuda-export-test PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/modules
+                ${CMAKE_CURRENT_SOURCE_DIR}/modules/ffmpeg
+                ${CMAKE_CURRENT_SOURCE_DIR}/abi/include
+                ${CMAKE_SOURCE_DIR}/common/include
+                ${CUDAToolkit_INCLUDE_DIRS})
+            target_compile_definitions(kopaw-cuda-export-test PRIVATE
+                KOPAW_BUILD_VULKAN=1
+                KOPAW_HAVE_CUDA=1
+                __STDC_CONSTANT_MACROS __STDC_LIMIT_MACROS)
+            target_link_libraries(kopaw-cuda-export-test PRIVATE
+                kop-common PkgConfig::FFMPEG Vulkan::Vulkan ${CMAKE_DL_LIBS})
+            add_test(NAME kopaw-cuda-export COMMAND kopaw-cuda-export-test)
+            set_tests_properties(kopaw-cuda-export PROPERTIES
+                SKIP_RETURN_CODE 77
+                TIMEOUT 120)
+        endif()
 
         # HDR 显示能力协商与 HDR10 编码数学（无 GPU/显示器依赖）。
         add_executable(kopaw-vk-hdr-test

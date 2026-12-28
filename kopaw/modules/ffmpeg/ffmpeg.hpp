@@ -20,6 +20,11 @@
 #define __STDC_LIMIT_MACROS
 #endif
 
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+// CUDA 原生 DMA-BUF 导出需要 AVCUDADeviceContext；其头文件要求先见到 <cuda.h>。
+#include <cuda.h>
+#endif
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
@@ -34,6 +39,9 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+#include <libavutil/hwcontext_cuda.h>
+#endif
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libavutil/mastering_display_metadata.h>

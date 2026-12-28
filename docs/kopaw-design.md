@@ -119,8 +119,22 @@ KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现�
   本地渲染端导入失败时丢弃当前帧，RenderNode 通知解码器关闭原生输出，后续帧自动回到 CPU 路径；
 - `KopmsSinkNode` 识别 `KOPAW_MEMORY_DMABUF` 且有 `drm_fourcc` 的帧，直接把
   planes/fence 包装为 BUS2LAYER `FRAME_SUBMIT`，不会先转成 RGBA 再二次导出；
-- CUVID 原生导出依赖 CUDA-EGL/DMA-BUF 互操作，暂留软拷贝回退；
-  其他 VAAPI 表面格式也走软拷贝回退。
+- `CudaDmabufExporter`（`modules/ffmpeg/cuda_export.cpp`，构建机有 CUDA 工具包
+  头文件时启用，`libcuda` 运行期按需加载）：NVDEC 表面由 CUVID 内部管理，CUDA
+  VMM 导出的 POSIX fd 也不是 Vulkan 可导入的 DMA-BUF，因此在同一块 NVIDIA GPU
+  上用 Vulkan 分配带 `OPAQUE_FD|DMA_BUF` 双句柄的 LINEAR NV12/P010 图像；CUDA 以
+  opaque fd 导入显存，`cuMemcpy2D` 在解码器的上下文与流上完成设备内拷贝并同步
+  （不经过系统内存，但有一次显存内拷贝），消费方拿到 DMA-BUF fd。NVIDIA 导入方
+  不采用显式的第二平面偏移，而按自身补齐的 Y 平面大小放置 UV：导出器按驱动
+  报告的平面大小安排布局，并在 `planes[]` 中如实声明；
+- CUDA 导出槽位按（尺寸、格式）池化（上限 8）。在飞帧共享池状态，可比导出器
+  活得久；分辨率变化后过时的空闲槽位原地重建。槽位耗尽只对该帧返回回退信号
+  （解码器拉回系统内存），驱动或格式能力导致的失败才永久回退；
+- CUDA 导出要求 Vulkan 消费方与解码在同一块 NVIDIA GPU：按设备名选中并在
+  `VK_EXT_pci_bus_info` 可用时核对 PCI 总线号，不一致则初始化失败并保持 CPU
+  路径。实测 Intel i915 导入 NVIDIA DMA-BUF 触发 `VK_ERROR_DEVICE_LOST`，NVIDIA
+  也不能采样 Intel 导出的双平面 VAAPI 表面，跨厂商零拷贝不在保证范围内；
+- 其他 VAAPI/CUDA 表面格式仍走软拷贝回退。
 
 **延迟记账（音频尾部修复）**
 - 汇聚节点不再由引擎在 EOS 交付时自动计数，改为显式 `kopaw_node_sink_done`；
@@ -241,6 +255,11 @@ MaxCLL 和 MaxFALL。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在�
 
 回归检查：`cmake --build --preset relwithdebinfo --target kopaw-vk-ycbcr-test`
 和 `ctest --test-dir build/relwithdebinfo -R '^kopaw-vk-ycbcr$' --output-on-failure`。
+CUDA 导出回归：`ctest --test-dir build/relwithdebinfo -R '^kopaw-cuda-export$'
+--output-on-failure`（合成 CUDA NV12/P010 帧 → 导出 → 同卡 Vulkan 导入回读逐字节
+比对，覆盖槽位池、分辨率切换回收、导出器先于在飞帧销毁与 fd 不泄漏；无 NVIDIA
+驱动时跳过）。设置 `KOPAW_CUDA_TEST_MEDIA=<H.264/HEVC 文件>` 时追加真实 NVDEC
+解码链路，导出结果与 `av_hwframe_transfer_data` 拉回的同一帧比对。
 该测试模拟驱动能力以覆盖格式独立性、modifier 查询、过滤回退、描述符计数和
 非法帧布局；真实硬解验证使用
 `KOPAW_HWACCEL=vaapi KOPAW_VK_VALIDATION=1 ./build/relwithdebinfo/kopaw/kopaw-player <vaapi-h264-or-hevc-media> --backend vulkan --zero-copy on --no-audio --duration 5`。
@@ -263,12 +282,13 @@ MaxCLL 和 MaxFALL。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在�
   KOPMS BUS；导出失败会回退软拷贝，本地 Vulkan 导入失败后也会在下一帧切回 CPU 路径；
 - 帧携带 range/matrix/transfer/primaries/HDR 元数据，渲染时按声明的传递函数
   走完整色彩管线（EOTF→色调映射→sRGB）；不再按高度猜矩阵；
-- CUVID 原生导出（需 CUDA-EGL 互操作）与 NV12/P010 以外的原生表面格式待演进；
+- CUDA 原生导出覆盖 NV12/P010：一次显存内拷贝，消费方须与解码同一块 NVIDIA
+  GPU；NV12/P010 以外的原生表面格式待按需扩展导出器；
 - 图内仍未提供通用编码器节点；编码/封装目前集中在 `kopaw-transcode` 工具。
 - 网络输入已在 transcode 路径可用，复杂协议重连策略和生产级 jitter buffer 仍待演进。
 
 ## 7. 演进路线
 
-见 `docs/roadmap.md`（P2 已完成：多入边/工作窃取调度、VAAPI 原生 DMA-BUF 导出和
-KOPAW YCbCr 导入；后续集中于 CUVID、色彩元数据/动态降级、swapchain 流水化和
+见 `docs/roadmap.md`（P2 已完成：多入边/工作窃取调度、VAAPI 与 CUDA 原生 DMA-BUF 导出和
+KOPAW YCbCr 导入；后续集中于色彩元数据/动态降级、swapchain 流水化和
 DRM 直出真机验证）。

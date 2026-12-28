@@ -1,8 +1,9 @@
 // 视频解码节点（响应式）：收包帧 → 解码（硬解探测/回退软解）→
 // swscale → 池化 RGBA 帧发射。
-// P2 硬解零拷贝：set_native_output(true) 且 VAAPI 硬解激活时，解码表面经
-// vaExportSurfaceHandle 原生导出为 KOPAW_MEMORY_DMABUF（NV12/P010）帧直发下游；
-// 导出不可用时自动回退系统内存路径。CPU 帧路径行为不变。
+// P2 硬解零拷贝：set_native_output(true) 且 VAAPI/CUDA 硬解激活时，解码表面
+// 原生导出为 KOPAW_MEMORY_DMABUF（NV12/P010）帧直发下游（VAAPI 经
+// vaExportSurfaceHandle，CUDA 经同卡 Vulkan 分配 + 设备内拷贝）；导出不可用时
+// 自动回退系统内存路径。CPU 帧路径行为不变。
 #pragma once
 #include <atomic>
 #include <string>
@@ -16,6 +17,16 @@
 #include "native_dmabuf.hpp"
 #if KOPAW_HAVE_LIBVA
 #include "vaapi_export.hpp"
+#endif
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+#include "cuda_export.hpp"
+#endif
+
+// 任一硬解后端带有原生 DMA-BUF 导出器时置 1；否则解码节点只输出系统内存。
+#if KOPAW_HAVE_LIBVA || (defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA)
+#define KOPAW_HAVE_NATIVE_EXPORT 1
+#else
+#define KOPAW_HAVE_NATIVE_EXPORT 0
 #endif
 
 namespace kopaw {
@@ -31,8 +42,8 @@ public:
     KopawNodeDesc desc(KopawGraph* g);
     void set_output(KopawOutput out) { out_ = out; }
     void set_graph(KopawGraph* g) { g_ = g; }
-    // 请求原生 DMA-BUF 输出（须在图 start 前调用）。仅当 VAAPI 硬解激活且
-    // 驱动支持导出时生效；KOPAW_ZERO_COPY=0 可强制关闭。
+    // 请求原生 DMA-BUF 输出（须在图 start 前调用）。仅当 VAAPI/CUDA 硬解激活
+    // 且驱动支持导出时生效；KOPAW_ZERO_COPY=0 可强制关闭。
     void set_native_output(bool on) { native_output_.store(on, std::memory_order_release); }
     bool native_output() const {
         return native_output_.load(std::memory_order_acquire);
@@ -43,8 +54,8 @@ public:
     uint32_t native_dmabuf_format_mask() const {
         return native_format_mask_.load(std::memory_order_acquire);
     }
-    // CUDA/CUVID remains CPU-fallback only until a CUDA-EGL/DMA-BUF interop
-    // exporter exists; do not advertise a synthetic native path.
+    // 当前硬解后端是否有原生 DMA-BUF 导出器（构建期可选：VAAPI 需 libva，
+    // CUDA 需 CUDA driver API 头文件）。驱动能力在首次导出时探测。
     bool native_dmabuf_export_supported() const;
 
     int32_t send_impl(KopawFrame* f);
@@ -80,6 +91,10 @@ private:
 #if KOPAW_HAVE_LIBVA
     VaapiDmabufExporter va_export_;
     bool va_export_tried_ = false;
+#endif
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+    CudaDmabufExporter cuda_export_;
+    bool cuda_export_tried_ = false;
 #endif
 
     KopawGraph* g_ = nullptr;

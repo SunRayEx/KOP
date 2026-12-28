@@ -30,16 +30,22 @@ KopawNodeVTable make_vtable() {
     return vt;
 }
 const KopawNodeVTable kVTable = make_vtable();
+
+// CUDA 导出槽位上限（空闲池 + 在飞帧）；耗尽时该帧回退拉回路径，不阻塞解码。
+constexpr uint32_t kCudaExportSlots = 8;
 }  // namespace
 
 VideoDecoderNode::~VideoDecoderNode() = default;
 
 bool VideoDecoderNode::native_dmabuf_export_supported() const {
+    if (!hw_active_) return false;
 #if KOPAW_HAVE_LIBVA
-    return hw_active_ && hw_.type == AV_HWDEVICE_TYPE_VAAPI;
-#else
-    return false;
+    if (hw_.type == AV_HWDEVICE_TYPE_VAAPI) return true;
 #endif
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+    if (hw_.type == AV_HWDEVICE_TYPE_CUDA) return true;
+#endif
+    return false;
 }
 
 enum AVPixelFormat VideoDecoderNode::get_hw_format(AVCodecContext* ctx,
@@ -202,7 +208,7 @@ int32_t VideoDecoderNode::decode_frame_to_rgba(AVFrame* raw) {
     if (!hardware_frame) {
         return emit_converted(raw);
     }
-    // P2 硬解零拷贝：优先原生 DMA-BUF 导出（VAAPI），失败回退拉回路径
+    // P2 硬解零拷贝：优先原生 DMA-BUF 导出（VAAPI/CUDA），失败回退拉回路径
     if (OwnedFrame* native = try_export_native(raw)) {
         return kopaw_graph_emit(g_, out_, native->ptr());
     }
@@ -218,17 +224,53 @@ int32_t VideoDecoderNode::decode_frame_to_rgba(AVFrame* raw) {
 }
 
 OwnedFrame* VideoDecoderNode::try_export_native(AVFrame* raw) {
-#if KOPAW_HAVE_LIBVA
+#if KOPAW_HAVE_NATIVE_EXPORT
     if (!native_output_.load(std::memory_order_acquire) || native_failed_) return nullptr;
     const uint32_t accepted_formats =
         native_format_mask_.load(std::memory_order_acquire);
     if (accepted_formats == kNativeDmabufFormatNone) return nullptr;
     const char* zc = getenv("KOPAW_ZERO_COPY");
     if (zc && zc[0] == '0') return nullptr;
+    if (!hw_.device_ref || !hw_.device_ref->data) {
+        native_failed_ = true;
+        KOP_LOG_INFO(kTag, "缺少硬解设备上下文，保持系统内存输出");
+        return nullptr;
+    }
+
+    if (hw_.type == AV_HWDEVICE_TYPE_CUDA) {
+#if defined(KOPAW_HAVE_CUDA) && KOPAW_HAVE_CUDA
+        if (!cuda_export_tried_) {
+            cuda_export_tried_ = true;
+            std::string err;
+            if (!cuda_export_.init(hw_.device_ref.get(), kCudaExportSlots, &err)) {
+                native_failed_ = true;
+                KOP_LOG_INFO(kTag, "CUDA 导出器初始化失败（%s），保持系统内存输出",
+                             err.c_str());
+                return nullptr;
+            }
+            KOP_LOG_INFO(kTag,
+                         "零拷贝输出：CUDA 解码表面经设备内拷贝导出 DMA-BUF（NV12/P010）");
+        }
+        std::string err;
+        bool busy = false;
+        OwnedFrame* o = cuda_export_.export_frame(raw, accepted_formats, &err, &busy);
+        if (!o) {
+            if (busy) return nullptr;  // 槽位暂时耗尽：仅本帧回退拉回路径
+            // 首次失败即永久回退：逐帧重试只会刷日志（驱动/格式能力不变）
+            native_failed_ = true;
+            KOP_LOG_WARN(kTag, "原生导出不可用（%s），回退系统内存路径", err.c_str());
+        }
+        return o;
+#else
+        (void)raw;
+        return nullptr;
+#endif
+    }
+
+#if KOPAW_HAVE_LIBVA
     if (!va_export_tried_) {
         va_export_tried_ = true;
-        if (hw_.type != AV_HWDEVICE_TYPE_VAAPI || !hw_.device_ref ||
-            !hw_.device_ref->data) {
+        if (hw_.type != AV_HWDEVICE_TYPE_VAAPI) {
             native_failed_ = true;
             KOP_LOG_INFO(kTag, "非 VAAPI 硬解，保持系统内存输出");
             return nullptr;
@@ -251,6 +293,10 @@ OwnedFrame* VideoDecoderNode::try_export_native(AVFrame* raw) {
         KOP_LOG_WARN(kTag, "原生导出不可用（%s），回退系统内存路径", err.c_str());
     }
     return o;
+#else
+    (void)raw;
+    return nullptr;
+#endif
 #else
     (void)raw;
     return nullptr;

@@ -405,8 +405,8 @@ int main(int argc, char** argv) {
             }
             if (native && !vdec->native_dmabuf_export_supported()) {
                 KOP_LOG_INFO(kTag,
-                             "当前硬解后端没有原生 DMA-BUF 导出器（CUDA 需要 "
-                             "EGL/DMA-BUF 互操作），保持 CPU 路径");
+                             "当前硬解后端没有原生 DMA-BUF 导出器（VAAPI 需 libva，"
+                             "CUDA 需 CUDA 工具包头文件），保持 CPU 路径");
                 native = false;
             }
             uint32_t native_formats = kopaw::kNativeDmabufFormatNone;
@@ -430,7 +430,7 @@ int main(int argc, char** argv) {
             if (native || local_native_requested) {
                 KOP_LOG_INFO(kTag,
                              "零拷贝：解码表面原生 DMA-BUF 直通下游"
-                             "（VAAPI 导出/导入失败自动回退 CPU 路径）");
+                             "（VAAPI/CUDA 导出；导出或导入失败自动回退 CPU 路径）");
             }
         }
         ready = true;
