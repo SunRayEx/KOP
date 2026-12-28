@@ -115,8 +115,16 @@ public:
     bool hdr_output_active() const;
     // 直出合成结果对应的 DRM fourcc（AB30 HDR10 / AR24 SDR）。
     uint32_t composite_fourcc() const;
-    // 最近一次 HDR 直出绘制使用的帧色彩元数据（用于生成 KMS side data）。
+    // 合成目标 DMA-BUF 的 DRM modifier：0 = 显式 LINEAR，
+    // kDrmFormatModInvalid（0x00ffffffffffffff）= 布局由驱动决定（未指定）。
+    uint64_t composite_modifier() const;
+    // 最近一次 HDR 直出绘制使用的帧色彩元数据（用于生成 KMS side data）：
+    // 按字段块跨项合并，SDR overlay 不会覆盖视频的 mastering/CLL 元数据。
     bool last_hdr_color_metadata(KopawColorMetadata* out) const;
+    // 直出 HDR10 目标/原子提交被驱动或内核拒绝时，原地重建 SDR（B8G8R8A8）
+    // 合成目标与渲染管线，保留 pending 帧与其输入描述符、释放回调契约。
+    // 非 HDR 直出或重建失败时返回 false。
+    bool downgrade_hdr_to_sdr(std::string* error);
 
     // DRM 直出：把当前合成结果导出为线性 DMA-BUF（由调用方 AddFB2 +
     // page_flip；flip 完成前不得释放场景窗口持有的帧）。

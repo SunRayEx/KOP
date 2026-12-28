@@ -11,6 +11,7 @@
 #include "../../frame.hpp"
 #include "kop/color_pipeline.hpp"
 #include "kop/log.h"
+#include "kop/vk_yuv_manual.hpp"
 
 // 由 CMake 嵌入步骤生成（shaders/*.vert|frag → SPIR-V 字节数组）
 extern "C" {
@@ -18,6 +19,8 @@ extern const uint8_t kopaw_vert_spv[];
 extern const unsigned int kopaw_vert_spv_len;
 extern const uint8_t kopaw_frag_spv[];
 extern const unsigned int kopaw_frag_spv_len;
+extern const uint8_t kopaw_frag_yuv_manual_spv[];
+extern const unsigned int kopaw_frag_yuv_manual_spv_len;
 }
 
 namespace kopaw {
@@ -33,6 +36,14 @@ VkPushConstantRange color_pc_range() {
     range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     range.offset = 0;
     range.size = sizeof(kop::ColorPushConstants);
+    return range;
+}
+
+VkPushConstantRange manual_yuv_pc_range() {
+    VkPushConstantRange range{};
+    range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    range.offset = 0;
+    range.size = sizeof(kop::YuvManualPushConstants);
     return range;
 }
 
@@ -317,6 +328,7 @@ bool VulkanBackend::create_device(std::string* error) {
     features.pNext = &ycbcr;
     vkGetPhysicalDeviceFeatures2(pd_, &features);
     ycbcr_enabled_ = ycbcr.samplerYcbcrConversion == VK_TRUE;
+    ycbcr.samplerYcbcrConversion = ycbcr_enabled_ ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceVulkan13Features features13{};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     features13.dynamicRendering = VK_TRUE;
@@ -389,7 +401,7 @@ uint32_t VulkanBackend::find_memory_type(uint32_t type_bits,
 }
 
 uint32_t VulkanBackend::dmabuf_format_mask() const {
-    if (!inited_ || !ycbcr_enabled_ || !ext_dmabuf_ || !ext_drm_modifier_ ||
+    if (!inited_ || !ext_dmabuf_ || !ext_drm_modifier_ ||
         !get_memory_fd_properties_) {
         return kNativeDmabufFormatNone;
     }
@@ -404,6 +416,10 @@ uint32_t VulkanBackend::dmabuf_format_mask() const {
     };
     uint32_t formats = kNativeDmabufFormatNone;
     for (const Candidate& candidate : candidates) {
+        // NV12 只走 VkSamplerYcbcrConversion；P010 还支持无 conversion 的手动双平面路径。
+        if (!ycbcr_enabled_ && candidate.bit != kNativeDmabufFormatP010) {
+            continue;
+        }
         VkFormatProperties props{};
         vkGetPhysicalDeviceFormatProperties(pd_, candidate.format, &props);
         if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0) {
@@ -560,7 +576,9 @@ bool VulkanBackend::recreate_swapchain(std::string* error) {
     for (auto& yuv : yuv_pipelines_) {
         if (yuv->pipeline) vkDestroyPipeline(dev_, yuv->pipeline, nullptr);
         yuv->pipeline = VK_NULL_HANDLE;
-        if (build_pipeline(yuv->layout, &yuv->pipeline, error)) return true;
+        if (build_pipeline(yuv->layout, &yuv->pipeline, error,
+                           yuv->config.manual_planes))
+            return true;
     }
     return false;
 }
@@ -612,7 +630,8 @@ bool VulkanBackend::create_pipeline(std::string* error) {
 }
 
 bool VulkanBackend::build_pipeline(VkPipelineLayout layout,
-                                   VkPipeline* pipeline, std::string* error) {
+                                   VkPipeline* pipeline, std::string* error,
+                                   bool manual_yuv) {
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smci.codeSize = kopaw_vert_spv_len;
@@ -621,8 +640,10 @@ bool VulkanBackend::build_pipeline(VkPipelineLayout layout,
     if (vkfail(vkCreateShaderModule(dev_, &smci, nullptr, &vs),
                "顶点着色器模块", error))
         return true;
-    smci.codeSize = kopaw_frag_spv_len;
-    smci.pCode = reinterpret_cast<const uint32_t*>(kopaw_frag_spv);
+    smci.codeSize =
+        manual_yuv ? kopaw_frag_yuv_manual_spv_len : kopaw_frag_spv_len;
+    smci.pCode = reinterpret_cast<const uint32_t*>(
+        manual_yuv ? kopaw_frag_yuv_manual_spv : kopaw_frag_spv);
     VkShaderModule fs{};
     if (vkfail(vkCreateShaderModule(dev_, &smci, nullptr, &fs),
                "片段着色器模块", error)) {
@@ -703,13 +724,18 @@ bool VulkanBackend::build_pipeline(VkPipelineLayout layout,
 VulkanBackend::YuvPipeline*
 VulkanBackend::ensure_yuv_pipeline(YcbcrConfig config, uint32_t width,
                                    uint32_t height, std::string* error) {
+    // 先解析 manual_planes / UV filter / descriptor_count（P010 在 ANV 上会
+    // 落入 manual_planes=true），再据此匹配缓存。
+    if (!query_ycbcr_support(pd_, width, height, &config, error))
+        return nullptr;
     for (auto& entry : yuv_pipelines_) {
         const auto& key = entry->config;
         if (key.format == config.format && key.modifier == config.modifier &&
             key.model == config.model && key.range == config.range &&
             key.x_chroma_location == config.x_chroma_location &&
             key.y_chroma_location == config.y_chroma_location &&
-            key.filter == config.filter) {
+            key.filter == config.filter &&
+            key.manual_planes == config.manual_planes) {
             if (width > key.max_extent.width ||
                 height > key.max_extent.height) {
                 *error = "YCbCr dimensions exceed the device format limits";
@@ -718,55 +744,84 @@ VulkanBackend::ensure_yuv_pipeline(YcbcrConfig config, uint32_t width,
             return entry.get();
         }
     }
-    if (!query_ycbcr_support(pd_, width, height, &config, error))
-        return nullptr;
     auto entry = std::make_unique<YuvPipeline>();
     auto& yuv = *entry;
     yuv.config = config;
-    VkSamplerYcbcrConversionCreateInfo conversion{};
-    conversion.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
-    conversion.format = config.format;
-    conversion.ycbcrModel = config.model;
-    conversion.ycbcrRange = config.range;
-    conversion.components = {
-        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-    conversion.xChromaOffset = config.x_chroma_location;
-    conversion.yChromaOffset = config.y_chroma_location;
-    conversion.chromaFilter = config.filter;
     auto failed = [&](VkResult result, const char* operation) {
         if (!vkfail(result, operation, error)) return false;
         destroy_yuv_pipeline(yuv);
         return true;
     };
-    if (failed(vkCreateSamplerYcbcrConversion(dev_, &conversion, nullptr,
-                                              &yuv.conversion),
-               "YCbCr conversion"))
-        return nullptr;
+
     VkSamplerYcbcrConversionInfo linked{};
     linked.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
-    linked.conversion = yuv.conversion;
     VkSamplerCreateInfo sampler{};
     sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sampler.pNext = &linked;
     sampler.magFilter = sampler.minFilter = config.filter;
     sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (failed(vkCreateSampler(dev_, &sampler, nullptr, &yuv.sampler),
-               "YCbCr sampler"))
-        return nullptr;
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    binding.pImmutableSamplers = &yuv.sampler;
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
     VkDescriptorSetLayoutCreateInfo descriptor_layout{};
     descriptor_layout.sType =
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    descriptor_layout.bindingCount = 1;
-    descriptor_layout.pBindings = &binding;
+
+    if (config.manual_planes) {
+        // 不使用 VkSamplerYcbcrConversion：普通非 immutable 双 sampler。
+        // binding 0 = PLANE_0（Y，NEAREST），binding 1 = PLANE_1（CbCr，config.filter）。
+        VkSamplerCreateInfo ysampler{};
+        ysampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        ysampler.magFilter = ysampler.minFilter = VK_FILTER_NEAREST;
+        ysampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ysampler.addressModeU = ysampler.addressModeV =
+            ysampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (failed(vkCreateSampler(dev_, &ysampler, nullptr, &yuv.sampler_y),
+                   "手动 YUV Y sampler"))
+            return nullptr;
+        if (failed(vkCreateSampler(dev_, &sampler, nullptr, &yuv.sampler),
+                   "手动 YUV UV sampler"))
+            return nullptr;
+        for (uint32_t i = 0; i < 2; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType =
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        descriptor_layout.bindingCount = 2;
+        descriptor_layout.pBindings = bindings;
+    } else {
+        VkSamplerYcbcrConversionCreateInfo conversion{};
+        conversion.sType =
+            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+        conversion.format = config.format;
+        conversion.ycbcrModel = config.model;
+        conversion.ycbcrRange = config.range;
+        conversion.components = {
+            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        conversion.xChromaOffset = config.x_chroma_location;
+        conversion.yChromaOffset = config.y_chroma_location;
+        conversion.chromaFilter = config.filter;
+        if (failed(vkCreateSamplerYcbcrConversion(dev_, &conversion, nullptr,
+                                                  &yuv.conversion),
+                   "YCbCr conversion"))
+            return nullptr;
+        linked.conversion = yuv.conversion;
+        sampler.pNext = &linked;
+        if (failed(vkCreateSampler(dev_, &sampler, nullptr, &yuv.sampler),
+                   "YCbCr sampler"))
+            return nullptr;
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[0].descriptorCount = 1;
+        bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[0].pImmutableSamplers = &yuv.sampler;
+        descriptor_layout.bindingCount = 1;
+        descriptor_layout.pBindings = bindings;
+    }
+
     if (failed(vkCreateDescriptorSetLayout(dev_, &descriptor_layout, nullptr,
                                            &yuv.descriptor_layout),
                "YCbCr descriptor layout"))
@@ -775,13 +830,15 @@ VulkanBackend::ensure_yuv_pipeline(YcbcrConfig config, uint32_t width,
     layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout.setLayoutCount = 1;
     layout.pSetLayouts = &yuv.descriptor_layout;
-    const VkPushConstantRange pc_range = color_pc_range();
+    const VkPushConstantRange pc_range =
+        config.manual_planes ? manual_yuv_pc_range() : color_pc_range();
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &pc_range;
     if (failed(vkCreatePipelineLayout(dev_, &layout, nullptr, &yuv.layout),
                "YCbCr pipeline layout"))
         return nullptr;
-    if (build_pipeline(yuv.layout, &yuv.pipeline, error)) {
+    if (build_pipeline(yuv.layout, &yuv.pipeline, error,
+                       config.manual_planes)) {
         destroy_yuv_pipeline(yuv);
         return nullptr;
     }
@@ -790,8 +847,11 @@ VulkanBackend::ensure_yuv_pipeline(YcbcrConfig config, uint32_t width,
         destroy_yuv_pipeline(yuv);
         return nullptr;
     }
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                              config.descriptor_count * kMaxFrames};
+    const uint32_t descriptors_per_set =
+        config.manual_planes ? 2u : config.descriptor_count;
+    VkDescriptorPoolSize size{
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        descriptors_per_set * kMaxFrames};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool.maxSets = kMaxFrames;
@@ -816,13 +876,15 @@ VulkanBackend::ensure_yuv_pipeline(YcbcrConfig config, uint32_t width,
                              ? "BT.2020 NCL"
                              : "BT.601";
     KOP_LOG_INFO(kTag,
-                 "YCbCr %s %s %s modifier=0x%llx descriptors=%u filter=%s",
+                 "YCbCr %s %s %s modifier=0x%llx descriptors=%u filter=%s "
+                 "path=%s",
                  config.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? "NV12" : "P010",
                  matrix,
                  config.range == VK_SAMPLER_YCBCR_RANGE_ITU_FULL ? "full" : "limited",
                  static_cast<unsigned long long>(config.modifier),
                  config.descriptor_count,
-                 config.filter == VK_FILTER_LINEAR ? "linear" : "nearest");
+                 config.filter == VK_FILTER_LINEAR ? "linear" : "nearest",
+                 config.manual_planes ? "manual-2plane" : "ycbcr-conversion");
     yuv_pipelines_.push_back(std::move(entry));
     return yuv_pipelines_.back().get();
 }
@@ -834,6 +896,7 @@ void VulkanBackend::destroy_yuv_pipeline(YuvPipeline& yuv) {
     if (yuv.descriptor_layout)
         vkDestroyDescriptorSetLayout(dev_, yuv.descriptor_layout, nullptr);
     if (yuv.sampler) vkDestroySampler(dev_, yuv.sampler, nullptr);
+    if (yuv.sampler_y) vkDestroySampler(dev_, yuv.sampler_y, nullptr);
     if (yuv.conversion)
         vkDestroySamplerYcbcrConversion(dev_, yuv.conversion, nullptr);
     yuv = YuvPipeline{};
@@ -1017,6 +1080,7 @@ bool VulkanBackend::ensure_texture(uint32_t w, uint32_t h, std::string* error) {
 }
 
 void VulkanBackend::destroy_imported(Imported& imp) {
+    if (imp.view_uv) vkDestroyImageView(dev_, imp.view_uv, nullptr);
     if (imp.view) vkDestroyImageView(dev_, imp.view, nullptr);
     if (imp.img) vkDestroyImage(dev_, imp.img, nullptr);
     if (imp.mem) vkFreeMemory(dev_, imp.mem, nullptr);
@@ -1069,9 +1133,24 @@ bool VulkanBackend::import_yuv(int slot, const KopawFrame* frame,
         explicit_mod.pPlaneLayouts = plane_layouts;
         external.pNext = &explicit_mod;
     }
-    ii.pNext = &external;
+    VkImageFormatListCreateInfo format_list{};
+    const VkFormat manual_view_formats[2] = {
+        kop::vkmanual::kP010Plane0ViewFormat,
+        kop::vkmanual::kP010Plane1ViewFormat};
+    if (pipeline.config.manual_planes) {
+        // VUID-VkImageCreateInfo-tiling-02353：DRM modifier + MUTABLE_FORMAT
+        // 必须携带非空 VkImageFormatListCreateInfo。
+        ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        format_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        format_list.viewFormatCount = 2;
+        format_list.pViewFormats = manual_view_formats;
+        format_list.pNext = &external;
+        ii.pNext = &format_list;
+    } else {
+        ii.pNext = &external;
+    }
     if (vkfail(vkCreateImage(dev_, &ii, nullptr, &imp.img),
-               "创建 NV12 导入图像", error))
+               "创建 YUV 导入图像", error))
         return false;
 
     VkMemoryRequirements req{};
@@ -1124,39 +1203,76 @@ bool VulkanBackend::import_yuv(int slot, const KopawFrame* frame,
         return false;
     }
 
-    // 整图视图（COLOR aspect 覆盖两平面）挂 ycbcr 转换：平面提取与色度
-    // 上采样由采样器固定功能完成
-    VkSamplerYcbcrConversionInfo conv_info{};
-    conv_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
-    conv_info.conversion = pipeline.conversion;
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    vi.pNext = &conv_info;
     vi.image = imp.img;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = image_format;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkfail(vkCreateImageView(dev_, &vi, nullptr, &imp.view),
-               "创建 YUV 导入视图", error)) {
-        destroy_imported(imp);
-        return false;
+    if (pipeline.config.manual_planes) {
+        // PLANE_0 / PLANE_1 单平面视图（R10X6 / R10X6G10X6）非需转换的 YCbCr
+        // 格式，pNext 不挂 VkSamplerYcbcrConversionInfo，components 保持 identity。
+        vi.format = kop::vkmanual::kP010Plane0ViewFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 1, 0, 1};
+        if (vkfail(vkCreateImageView(dev_, &vi, nullptr, &imp.view),
+                   "创建 YUV PLANE_0 视图", error)) {
+            destroy_imported(imp);
+            return false;
+        }
+        vi.format = kop::vkmanual::kP010Plane1ViewFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 1, 0, 1};
+        if (vkfail(vkCreateImageView(dev_, &vi, nullptr, &imp.view_uv),
+                   "创建 YUV PLANE_1 视图", error)) {
+            destroy_imported(imp);
+            return false;
+        }
+    } else {
+        // 整图视图（COLOR aspect 覆盖两平面）挂 ycbcr 转换：平面提取与色度
+        // 上采样由采样器固定功能完成
+        VkSamplerYcbcrConversionInfo conv_info{};
+        conv_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+        conv_info.conversion = pipeline.conversion;
+        vi.pNext = &conv_info;
+        vi.format = image_format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkfail(vkCreateImageView(dev_, &vi, nullptr, &imp.view),
+                   "创建 YUV 导入视图", error)) {
+            destroy_imported(imp);
+            return false;
+        }
     }
     imp.w = w;
     imp.h = h;
     imp.frame = const_cast<KopawFrame*>(frame);
     imp.frame->retain(imp.frame);
 
-    VkDescriptorImageInfo dii{};
-    dii.imageView = imp.view; // immutable 采样器，无需填 sampler
-    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkWriteDescriptorSet wr{};
-    wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    wr.dstSet = pipeline.sets[slot];
-    wr.dstBinding = 0;
-    wr.descriptorCount = 1;
-    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    wr.pImageInfo = &dii;
-    vkUpdateDescriptorSets(dev_, 1, &wr, 0, nullptr);
+    if (pipeline.config.manual_planes) {
+        VkDescriptorImageInfo dii[2]{};
+        dii[0] = {pipeline.sampler_y, imp.view,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        dii[1] = {pipeline.sampler, imp.view_uv,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[i].dstSet = pipeline.sets[slot];
+            wr[i].dstBinding = i;
+            wr[i].descriptorCount = 1;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr[i].pImageInfo = &dii[i];
+        }
+        vkUpdateDescriptorSets(dev_, 2, wr, 0, nullptr);
+    } else {
+        VkDescriptorImageInfo dii{};
+        dii.imageView = imp.view; // immutable 采样器，无需填 sampler
+        dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet wr{};
+        wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr.dstSet = pipeline.sets[slot];
+        wr.dstBinding = 0;
+        wr.descriptorCount = 1;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr.pImageInfo = &dii;
+        vkUpdateDescriptorSets(dev_, 1, &wr, 0, nullptr);
+    }
     KOP_LOG_DEBUG(kTag, "导入 YUV(%s) %ux%u fd=%d modifier=0x%llx",
                   image_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? "NV12"
                                                                      : "P010",
@@ -1319,6 +1435,8 @@ bool VulkanBackend::draw(const KopawFrame* frame) {
         to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
         to_read.dstQueueFamilyIndex = gq_family_;
         to_read.image = imported_[cur_tex_].img;
+        // VUID-VkImageMemoryBarrier-image-09242：非 disjoint 多平面图像的
+        // layout barrier aspectMask 必须为 COLOR_BIT（覆盖全部平面）。
         to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1422,9 +1540,41 @@ bool VulkanBackend::draw(const KopawFrame* frame) {
         primaries,
         kopaw::sdr_reference_white_cd(),
     };
-    vkCmdPushConstants(cmd, native_yuv ? yuv->layout : play_,
-                       VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(color_pc),
-                       &color_pc);
+    if (native_yuv && yuv->config.manual_planes) {
+        int32_t matrix = KOPAW_COLOR_MATRIX_BT601;
+        if (yuv->config.model ==
+            VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709) {
+            matrix = KOPAW_COLOR_MATRIX_BT709;
+        } else if (yuv->config.model ==
+                   VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020) {
+            matrix = KOPAW_COLOR_MATRIX_BT2020_NCL;
+        }
+        kop::YuvManualPushConstants m_pc{};
+        m_pc.bits10 =
+            yuv->config.format ==
+                    VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+                ? 1
+                : 0;
+        m_pc.matrix = matrix;
+        m_pc.range = yuv->config.range == VK_SAMPLER_YCBCR_RANGE_ITU_FULL
+                         ? KOPAW_COLOR_RANGE_FULL
+                         : KOPAW_COLOR_RANGE_LIMITED;
+        m_pc.transfer = color_pc.transfer;
+        m_pc.peak_in = color_pc.peak_in;
+        m_pc.out_mode = color_pc.out_mode;
+        m_pc.primaries = color_pc.primaries;
+        m_pc.sdr_ref = color_pc.sdr_ref;
+        m_pc.chroma_dx = kop::vkmanual::chroma_uv_offset(
+            yuv->config.x_chroma_location, w);
+        m_pc.chroma_dy = kop::vkmanual::chroma_uv_offset(
+            yuv->config.y_chroma_location, h);
+        vkCmdPushConstants(cmd, yuv->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(m_pc), &m_pc);
+    } else {
+        vkCmdPushConstants(cmd, native_yuv ? yuv->layout : play_,
+                           VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(color_pc),
+                           &color_pc);
+    }
     vkCmdDraw(cmd, 4, 1, 0, 0); // 三角带全屏四边形
     vkCmdEndRendering(cmd);
 

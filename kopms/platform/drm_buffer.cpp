@@ -23,9 +23,22 @@ const DrmKmsPlane* selected_primary_plane(const DrmKmsSnapshot& snapshot) {
     return nullptr;
 }
 
-bool has_modifier(const DrmDmabufImportRequest& request) {
+// 所有平面都给出了确定的 modifier（非 kDrmFormatModInvalid）时，才使用
+// DRM_MODE_FB_MODIFIERS 语义。未指定 modifier 或平面 modifier 不一致未指明
+// 时走 legacy AddFB2，绝不能把 DRM_FORMAT_MOD_INVALID 传给内核。
+bool planes_have_known_modifiers(const DrmDmabufImportRequest& request) {
     for (uint32_t i = 0; i < request.plane_count; ++i) {
-        if (request.planes[i].modifier != 0) return true;
+        if (request.planes[i].modifier == kDrmFormatModInvalid) return false;
+    }
+    return true;
+}
+
+// 是否存在非 LINEAR(0) 的显式 modifier：驱动不支持 FB modifiers 时必须拒绝，
+// 而纯 LINEAR 回退 legacy AddFB2 在所有驱动上语义一致。
+bool has_non_linear_modifier(const DrmDmabufImportRequest& request) {
+    for (uint32_t i = 0; i < request.plane_count; ++i) {
+        const uint64_t m = request.planes[i].modifier;
+        if (m != kDrmFormatModLinear && m != kDrmFormatModInvalid) return true;
     }
     return false;
 }
@@ -105,7 +118,7 @@ bool validate_dmabuf_import(const DrmDmabufImportRequest& request, int drm_fd,
             return false;
         }
     }
-    if (has_modifier(request) && !snapshot.addfb2_modifiers) {
+    if (has_non_linear_modifier(request) && !snapshot.addfb2_modifiers) {
         set_error(error, "DRM 设备不支持 framebuffer modifiers");
         return false;
     }
@@ -261,7 +274,8 @@ bool import_dmabuf_frame(int drm_fd, const DrmDmabufImportRequest& request,
     }
 
     uint32_t framebuffer_id = 0;
-    const int result = has_modifier(request)
+    const int result = (snapshot.addfb2_modifiers &&
+                        planes_have_known_modifiers(request))
                            ? drmModeAddFB2WithModifiers(
                                  drm_fd, request.width, request.height, request.format,
                                  handles.data(), pitches, offsets, modifiers, &framebuffer_id,

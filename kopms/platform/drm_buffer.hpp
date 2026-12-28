@@ -14,11 +14,17 @@
 
 namespace kopms {
 
+// 与 DRM_FORMAT_MOD_LINEAR / DRM_FORMAT_MOD_INVALID 数值一致，但不依赖
+// libdrm 头文件：0 = 显式线性布局；kDrmFormatModInvalid = modifier 未指定/
+// 布局由驱动内部决定（走 legacy AddFB2，绝不传给 AddFB2WithModifiers）。
+inline constexpr uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffull;
+inline constexpr uint64_t kDrmFormatModLinear = 0;
+
 struct DrmDmabufImportPlane {
     int fd = -1;
     uint32_t offset = 0;
     uint32_t stride = 0;
-    uint64_t modifier = 0;
+    uint64_t modifier = kDrmFormatModLinear;
 };
 
 struct DrmDmabufImportRequest {

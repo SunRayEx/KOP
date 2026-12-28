@@ -31,13 +31,18 @@ void main() {
     float v_raw = s.r;
 
     float y, u, v;
-    if (pc.range == 2) {  // KOPAW_COLOR_RANGE_FULL
+    if (pc.range == 2) {  // KOPAW_COLOR_RANGE_FULL → ITU_FULL
+        // Vulkan YCbCr 全范围中点为 2^(n-1)/(2^n-1)，不是精确的 0.5
+        //（10bit 512/1023 ≈ 0.500488，8bit 128/255 ≈ 0.501961）。
+        float q = pc.bits10 != 0 ? 1023.0 : 255.0;
+        float cz_full = (pc.bits10 != 0 ? 512.0 : 128.0) / q;
         y = y_raw;
-        u = u_raw - 0.5;
-        v = v_raw - 0.5;
+        u = u_raw - cz_full;
+        v = v_raw - cz_full;
     } else {
-        // Limited range: 8bit black/white = 16/235, chroma = 128+-112;
-        // P010 uses the corresponding 64/940 and 512+-448 representation.
+        // Limited range: u/v 是 KDF C'_B/C'_R（范围 [-0.5,0.5]，满幅 ±0.5），
+        // 因此分母带 2*ch；逆矩阵必须使用精确的 2(1-Kr)/2(1-Kb)，不能再用
+        // 已含 255/224 的电视系数（否则色度会被二次放大 1.138 倍）。
         float q, yb, ys, cz, ch;
         if (pc.bits10 != 0) {
             q = 1023.0; yb = 64.0; ys = 876.0; cz = 512.0; ch = 448.0;
@@ -49,14 +54,18 @@ void main() {
         v = (v_raw * q - cz) / (2.0 * ch);
     }
 
-    vec3 rgb;
-    if (pc.matrix == 3) {  // KOPAW_COLOR_MATRIX_BT2020_NCL
-        rgb = vec3(y + 1.475 * v, y - 0.165 * u - 0.571 * v, y + 1.881 * u);
-    } else if (pc.matrix == 2) {  // KOPAW_COLOR_MATRIX_BT709
-        rgb = vec3(y + 1.793 * v, y - 0.213 * u - 0.533 * v, y + 2.112 * u);
-    } else {
-        rgb = vec3(y + 1.596 * v, y - 0.391 * u - 0.813 * v, y + 2.018 * u);
+    float kr = 0.299, kb = 0.114;             // KOPAW_COLOR_MATRIX_BT601
+    if (pc.matrix == 3) {                     // KOPAW_COLOR_MATRIX_BT2020_NCL
+        kr = 0.2627; kb = 0.0593;
+    } else if (pc.matrix == 2) {              // KOPAW_COLOR_MATRIX_BT709
+        kr = 0.2126; kb = 0.0722;
     }
+    float kg = 1.0 - kr - kb;
+    float cr_scale = 2.0 * (1.0 - kr);
+    float cb_scale = 2.0 * (1.0 - kb);
+    vec3 rgb = vec3(y + cr_scale * v,
+                    y - (kb * cb_scale / kg) * u - (kr * cr_scale / kg) * v,
+                    y + cb_scale * u);
     out_color = vec4(clamp(kopaw_apply_color_out(rgb, pc.transfer, pc.peak_in,
                                               pc.out_mode, pc.primaries,
                                               pc.sdr_ref),

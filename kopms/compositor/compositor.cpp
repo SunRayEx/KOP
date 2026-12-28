@@ -1045,6 +1045,7 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
     request.plane_count = 1;
     request.planes[0].fd = fd;
     request.planes[0].stride = stride;
+    request.planes[0].modifier = g_scene.composite_modifier();
     std::string flip_error;
     std::unique_ptr<kopms::OutputHdrMetadata> hdr;
     if (g_scene.hdr_output_active()) {
@@ -1071,7 +1072,22 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
                      backoff_ms, flip_error.c_str());
         // commit 成功但 event 超时仍保留 pending framebuffer；完成回调
         // 将在 event 到达后释放场景帧，不能在此重复完成。
-        if (!output.page_flip_pending()) g_scene.complete_direct_present();
+        if (!output.page_flip_pending()) {
+            g_scene.complete_direct_present();
+            // HDR10 合成目标已建出但 KMS 拒绝扫描（如 FB modifier、BT.2020
+            // Colorspace 或 InfoFrame 校验失败）时，原地降级为 SDR 目标，
+            // 下一轮事件循环立即以 SDR 重新呈现，避免无限退避黑屏。
+            if (hdr && g_scene.hdr_output_active()) {
+                std::string downgrade_error;
+                if (g_scene.downgrade_hdr_to_sdr(&downgrade_error)) {
+                    retry_after = std::chrono::steady_clock::time_point{};
+                    failure_count = 0;
+                    KOP_LOG_WARN(kTag,
+                                 "HDR10 直出呈现被内核拒绝，已降级 SDR 继续显示：%s",
+                                 flip_error.c_str());
+                }
+            }
+        }
     }
 }
 

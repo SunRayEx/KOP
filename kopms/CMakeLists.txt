@@ -152,6 +152,8 @@ if(KOPMS_BUILD_VK_SCENE AND KOPAW_BUILD_VULKAN)
         DEPENDS glslang-standalone
                 ${KOPMS_SCENE_SHADER_DIR}/quad.vert ${KOPMS_SCENE_SHADER_DIR}/quad.frag
                 ${KOPMS_SCENE_SHADER_DIR}/nv12.frag
+                ${KOPMS_SCENE_SHADER_DIR}/quad_yuv_manual.frag
+                ${KOPMS_SCENE_SHADER_DIR}/color.glsl
         VERBATIM
     )
     target_sources(kopms-platform PRIVATE

@@ -15,6 +15,8 @@
 #include "kop/color_pipeline.hpp"
 #include "kop/log.h"
 #include "kop/vk_util.hpp"
+#include "kop/vk_yuv_manual.hpp"
+#include "hdr_metadata.hpp"
 
 #ifdef KOPMS_SCENE_WINDOW
 #define GLFW_INCLUDE_VULKAN
@@ -29,6 +31,8 @@ extern const uint8_t kopaw_frag_spv[];
 extern const unsigned int kopaw_frag_spv_len;
 extern const uint8_t kopaw_frag_nv12_spv[];
 extern const unsigned int kopaw_frag_nv12_spv_len;
+extern const uint8_t kopaw_frag_yuv_manual_spv[];
+extern const unsigned int kopaw_frag_yuv_manual_spv_len;
 }
 
 namespace kopms {
@@ -42,6 +46,21 @@ namespace {
 constexpr uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffull;
 constexpr int kYuvFormatCount = 2;
 constexpr int kYuvChromaVariantCount = 4;
+
+// chroma_variant 编码：0=mid/mid，1=cosited/mid（LEFT），2=mid/cosited（TOP），
+// 3=cosited/cosited（TOPLEFT）。同时用于转换路径 sampler 站点与手动路径 UV 偏移。
+const VkChromaLocation kXChromaSites[kYuvChromaVariantCount] = {
+    VK_CHROMA_LOCATION_MIDPOINT,
+    VK_CHROMA_LOCATION_COSITED_EVEN,
+    VK_CHROMA_LOCATION_MIDPOINT,
+    VK_CHROMA_LOCATION_COSITED_EVEN,
+};
+const VkChromaLocation kYChromaSites[kYuvChromaVariantCount] = {
+    VK_CHROMA_LOCATION_MIDPOINT,
+    VK_CHROMA_LOCATION_MIDPOINT,
+    VK_CHROMA_LOCATION_COSITED_EVEN,
+    VK_CHROMA_LOCATION_COSITED_EVEN,
+};
 
 int64_t now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -146,6 +165,44 @@ int dup_cloexec(int fd) {
     return static_cast<int>(fcntl(fd, F_DUPFD_CLOEXEC, 3));
 }
 
+// 检查某具体 DRM modifier 是否允许按指定 chroma_variant 做 YCbCr 转换采样。
+// VkImage 以 VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT 创建时，特性位必须看
+// VkDrmFormatModifierPropertiesEXT::drmFormatModifierTilingFeatures，而不能
+// 只看 optimalTilingFeatures。
+bool modifier_supports_conversion(VkPhysicalDevice physical, VkFormat format,
+                                  uint64_t modifier, uint32_t planes,
+                                  int variant) {
+    if (variant < 0 || variant >= kYuvChromaVariantCount) return false;
+    VkFormatFeatureFlags feat = 0;
+    if (!kop::vkmanual::query_modifier_entry(physical, format, modifier, planes,
+                                             &feat, nullptr)) {
+        return false;
+    }
+    if (!(feat & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
+    auto site_ok = [feat](VkChromaLocation loc) {
+        return loc == VK_CHROMA_LOCATION_COSITED_EVEN
+                   ? (feat & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT) != 0
+                   : (feat & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT) != 0;
+    };
+    if (!site_ok(kXChromaSites[variant]) || !site_ok(kYChromaSites[variant])) {
+        return false;
+    }
+    // create_ycbcr 按 optimalTilingFeatures 是否同时具备 LINEAR 与
+    // YCBCR_CONVERSION_LINEAR_FILTER 决定 chromaFilter 用 LINEAR 还是 NEAREST；
+    // 这里用同一判定，并在选 LINEAR 时要求该 modifier 也允许 linear 采样。
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(physical, format, &fp);
+    const VkFormatFeatureFlags linear_both =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+    const bool linear =
+        (fp.optimalTilingFeatures & linear_both) == linear_both;
+    if (linear && !(feat & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 struct VulkanScene::Impl {
@@ -167,6 +224,16 @@ struct VulkanScene::Impl {
     VkSamplerYcbcrConversion ycbcr[kYuvFormatCount][kYuvChromaVariantCount]{};
     VkSampler ycbcr_sampler[kYuvFormatCount][kYuvChromaVariantCount]{};
     VkDescriptorSetLayout dsl_yuv[kYuvFormatCount][kYuvChromaVariantCount]{};
+    // P010 手动双平面回退（不依赖 VkSamplerYcbcrConversion，适配 Mesa ANV P010
+    // modifier 缺 MIDPOINT/COSITED 特性位的情形）：binding 0=Y（NEAREST），
+    // binding 1=UV（LINEAR 或 NEAREST，由 modifier 能力决定，sampler 非 immutable）。
+    VkDescriptorSetLayout dsl_yuv_manual = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout_yuv_manual = VK_NULL_HANDLE;
+    VkPipeline pipeline_yuv_manual = VK_NULL_HANDLE;
+    VkSampler manual_sampler_y = VK_NULL_HANDLE;
+    VkSampler manual_sampler_uv_linear = VK_NULL_HANDLE;
+    VkSampler manual_sampler_uv_nearest = VK_NULL_HANDLE;
+    bool manual_yuv_logged = false;
     VkPipelineLayout
         pipeline_layout_yuv[kYuvFormatCount][kYuvChromaVariantCount]{};
     VkPipeline pipeline_yuv[kYuvFormatCount][kYuvChromaVariantCount]{};
@@ -205,27 +272,39 @@ struct VulkanScene::Impl {
     }
 
     void update_hdr_metadata(const KopawColorMetadata& color) {
-        hdr_content_color = color;
+        if (!merge_frame_hdr_metadata(color, &hdr_content_color)) return;
         has_hdr_content_color = true;
         if (!hdr_output || !ext_hdr_metadata || !set_hdr_metadata ||
             swapchain == VK_NULL_HANDLE ||
-            !(color.hdr.flags & KOPAW_HDR_FLAG_MASTERING_DISPLAY)) {
+            !(hdr_content_color.hdr.flags &
+              KOPAW_HDR_FLAG_MASTERING_DISPLAY)) {
             return;
         }
         VkHdrMetadataEXT metadata{};
         metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-        metadata.displayPrimaryRed = {color.hdr.display_primaries[0] / 100000.0f,
-                                      color.hdr.display_primaries[1] / 100000.0f};
-        metadata.displayPrimaryGreen = {color.hdr.display_primaries[2] / 100000.0f,
-                                        color.hdr.display_primaries[3] / 100000.0f};
-        metadata.displayPrimaryBlue = {color.hdr.display_primaries[4] / 100000.0f,
-                                       color.hdr.display_primaries[5] / 100000.0f};
-        metadata.whitePoint = {color.hdr.white_point[0] / 100000.0f,
-                               color.hdr.white_point[1] / 100000.0f};
-        metadata.maxLuminance = color.hdr.max_luminance / 1000.0f;
-        metadata.minLuminance = color.hdr.min_luminance / 1000.0f;
-        metadata.maxContentLightLevel = static_cast<float>(color.hdr.max_cll);
-        metadata.maxFrameAverageLightLevel = static_cast<float>(color.hdr.max_fall);
+        metadata.displayPrimaryRed = {
+            hdr_content_color.hdr.display_primaries[0] / 100000.0f,
+            hdr_content_color.hdr.display_primaries[1] / 100000.0f};
+        metadata.displayPrimaryGreen = {
+            hdr_content_color.hdr.display_primaries[2] / 100000.0f,
+            hdr_content_color.hdr.display_primaries[3] / 100000.0f};
+        metadata.displayPrimaryBlue = {
+            hdr_content_color.hdr.display_primaries[4] / 100000.0f,
+            hdr_content_color.hdr.display_primaries[5] / 100000.0f};
+        metadata.whitePoint = {
+            hdr_content_color.hdr.white_point[0] / 100000.0f,
+            hdr_content_color.hdr.white_point[1] / 100000.0f};
+        metadata.maxLuminance = hdr_content_color.hdr.max_luminance / 1000.0f;
+        metadata.minLuminance = hdr_content_color.hdr.min_luminance / 1000.0f;
+        if (hdr_content_color.hdr.flags & KOPAW_HDR_FLAG_CONTENT_LIGHT) {
+            metadata.maxContentLightLevel =
+                static_cast<float>(hdr_content_color.hdr.max_cll);
+            metadata.maxFrameAverageLightLevel =
+                static_cast<float>(hdr_content_color.hdr.max_fall);
+        } else {
+            metadata.maxContentLightLevel = metadata.maxLuminance;
+            metadata.maxFrameAverageLightLevel = metadata.maxLuminance;
+        }
         if (metadata.maxLuminance <= 0.0f) metadata.maxLuminance = options.display.peak_nits;
         if (metadata.minLuminance < 0.0f) metadata.minLuminance = 0.0f;
         set_hdr_metadata(ctx.device, 1, &swapchain, &metadata);
@@ -284,13 +363,15 @@ struct VulkanScene::Impl {
         uint32_t h = 0;
         bool layout_done = false;  // UNDEFINED→GENERAL 已转换
         bool yuv = false;          // 两平面 YUV 导入（pipeline_yuv 绘制）
+        bool yuv_manual = false;   // 手动双平面单平面视图路径（pipeline_yuv_manual）
         int32_t bits10 = 0;        // 1 = P010（10bit 量化）
         int32_t chroma_variant = 0;
         KopawColorMetadata color{};
         bool has_color_metadata = false;  // false = 色彩字段不可信，RGBA 路径直通
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;     // YUV: COLOR 或 PLANE_0
+        VkImageView view_uv = VK_NULL_HANDLE;  // yuv_manual: PLANE_1
         VkDescriptorSet dset = VK_NULL_HANDLE;
     };
     std::map<uint64_t, Item> pending;
@@ -302,6 +383,10 @@ struct VulkanScene::Impl {
         if (item->dset != VK_NULL_HANDLE) {
             vkFreeDescriptorSets(ctx.device, dpool, 1, &item->dset);
             item->dset = VK_NULL_HANDLE;
+        }
+        if (item->view_uv != VK_NULL_HANDLE) {
+            vkDestroyImageView(ctx.device, item->view_uv, nullptr);
+            item->view_uv = VK_NULL_HANDLE;
         }
         if (item->view != VK_NULL_HANDLE) {
             vkDestroyImageView(ctx.device, item->view, nullptr);
@@ -412,22 +497,16 @@ struct VulkanScene::Impl {
     // that and applies the explicit range/matrix. The four supported sites
     // need separate immutable samplers.
     bool create_ycbcr(std::string* error) {
+        // VUID-vkCreateSamplerYcbcrConversion-ycbcr-00907：必须先启用
+        // samplerYcbcrConversion feature（vk_util 在支持时已开启）。未启用时
+        // 仍可走 P010 手动双平面路径。
+        if (!ctx.sampler_ycbcr_conversion) return false;
         const VkFormat fmts[kYuvFormatCount] = {
             VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
             VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
         };
-        const VkChromaLocation x_sites[kYuvChromaVariantCount] = {
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_CHROMA_LOCATION_COSITED_EVEN,
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_CHROMA_LOCATION_COSITED_EVEN,
-        };
-        const VkChromaLocation y_sites[kYuvChromaVariantCount] = {
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_CHROMA_LOCATION_COSITED_EVEN,
-            VK_CHROMA_LOCATION_COSITED_EVEN,
-        };
+        const VkChromaLocation* x_sites = kXChromaSites;
+        const VkChromaLocation* y_sites = kYChromaSites;
         bool available = false;
         for (int i = 0; i < kYuvFormatCount; ++i) {
             VkFormatProperties fp{};
@@ -590,7 +669,10 @@ struct VulkanScene::Impl {
                        "vkCreateGraphicsPipelines", error);
     }
 
-    bool create_pipeline(std::string* error) {
+    // 与输出像素格式无关的共享描述符布局、immutable 采样器与 YCbCr 转换。
+    // 只创建一次：即使输出 target_format/render_pass/pipeline 重建，已有
+    // Item 的 VkDescriptorSet 仍然与新 pipeline_layout 完全兼容。
+    bool create_descriptor_layouts(std::string* error) {
         VkSamplerCreateInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         si.magFilter = VK_FILTER_LINEAR;
@@ -600,7 +682,7 @@ struct VulkanScene::Impl {
         si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkfail(vkCreateSampler(ctx.device, &si, nullptr, &sampler),
                    "vkCreateSampler", error)) {
-            return false;
+            return true;  // 本函数与 create_pipeline 同惯例：true = 失败
         }
         VkDescriptorSetLayoutBinding bind{};
         bind.binding = 0;
@@ -613,11 +695,54 @@ struct VulkanScene::Impl {
         dli.pBindings = &bind;
         if (vkfail(vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl),
                    "vkCreateDescriptorSetLayout", error)) {
-            return false;
+            return true;
+        }
+        // 手动双平面回退：非 immutable 双采样器 + 双绑定 DSL（只建一次，
+        // switch_to_sdr / 交换链重建只重建 pipeline，不重建这些布局与采样器）。
+        VkSamplerCreateInfo msi{};
+        msi.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        msi.magFilter = msi.minFilter = VK_FILTER_NEAREST;
+        msi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        msi.addressModeU = msi.addressModeV = msi.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vkfail(vkCreateSampler(ctx.device, &msi, nullptr, &manual_sampler_y),
+                   "vkCreateSampler(manual_y)", error)) {
+            return true;
+        }
+        if (vkfail(vkCreateSampler(ctx.device, &msi, nullptr,
+                                   &manual_sampler_uv_nearest),
+                   "vkCreateSampler(manual_uv_nearest)", error)) {
+            return true;
+        }
+        msi.magFilter = msi.minFilter = VK_FILTER_LINEAR;
+        if (vkfail(vkCreateSampler(ctx.device, &msi, nullptr,
+                                   &manual_sampler_uv_linear),
+                   "vkCreateSampler(manual_uv_linear)", error)) {
+            return true;
+        }
+        VkDescriptorSetLayoutBinding mbind[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            mbind[i].binding = i;
+            mbind[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            mbind[i].descriptorCount = 1;
+            mbind[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo mdli{};
+        mdli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        mdli.bindingCount = 2;
+        mdli.pBindings = mbind;
+        if (vkfail(vkCreateDescriptorSetLayout(ctx.device, &mdli, nullptr,
+                                               &dsl_yuv_manual),
+                   "vkCreateDescriptorSetLayout(yuv_manual)", error)) {
+            return true;
         }
         // 两平面 YUV：per-format ycbcr 转换（RGB_IDENTITY）+ immutable 采样器
         ycbcr_ok = create_ycbcr(error);
+        return false;
+    }
 
+    bool create_pipeline(std::string* error) {
+        // 惯例：true = 失败（与 init 中 if (create_*(error)) return true 一致）。
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = kopaw_vert_spv_len;
@@ -627,14 +752,14 @@ struct VulkanScene::Impl {
         VkShaderModule fs_yuv = VK_NULL_HANDLE;
         if (vkfail(vkCreateShaderModule(ctx.device, &smci, nullptr, &vs),
                    "vkCreateShaderModule(vs)", error)) {
-            return false;
+            return true;
         }
         smci.codeSize = kopaw_frag_spv_len;
         smci.pCode = reinterpret_cast<const uint32_t*>(kopaw_frag_spv);
         if (vkfail(vkCreateShaderModule(ctx.device, &smci, nullptr, &fs),
                    "vkCreateShaderModule(fs)", error)) {
             vkDestroyShaderModule(ctx.device, vs, nullptr);
-            return false;
+            return true;
         }
         smci.codeSize = kopaw_frag_nv12_spv_len;
         smci.pCode = reinterpret_cast<const uint32_t*>(kopaw_frag_nv12_spv);
@@ -642,7 +767,7 @@ struct VulkanScene::Impl {
                    "vkCreateShaderModule(fs_yuv)", error)) {
             vkDestroyShaderModule(ctx.device, vs, nullptr);
             vkDestroyShaderModule(ctx.device, fs, nullptr);
-            return false;
+            return true;
         }
         const bool ok_rgba = build_pipeline(vs, fs, dsl, sizeof(kop::ColorPushConstants),
                                             &pipeline_layout, &pipeline, error);
@@ -657,10 +782,31 @@ struct VulkanScene::Impl {
                                         &pipeline_yuv[i][variant], error);
             }
         }
+        bool ok_manual = ok_rgba;
+        if (dsl_yuv_manual != VK_NULL_HANDLE) {
+            VkShaderModule fs_manual = VK_NULL_HANDLE;
+            VkShaderModuleCreateInfo mci{};
+            mci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            mci.codeSize = kopaw_frag_yuv_manual_spv_len;
+            mci.pCode =
+                reinterpret_cast<const uint32_t*>(kopaw_frag_yuv_manual_spv);
+            if (vkfail(vkCreateShaderModule(ctx.device, &mci, nullptr, &fs_manual),
+                       "vkCreateShaderModule(fs_yuv_manual)", error)) {
+                vkDestroyShaderModule(ctx.device, vs, nullptr);
+                vkDestroyShaderModule(ctx.device, fs, nullptr);
+                vkDestroyShaderModule(ctx.device, fs_yuv, nullptr);
+                return true;
+            }
+            ok_manual = build_pipeline(
+                vs, fs_manual, dsl_yuv_manual,
+                sizeof(kop::YuvManualPushConstants), &pipeline_layout_yuv_manual,
+                &pipeline_yuv_manual, error);
+            vkDestroyShaderModule(ctx.device, fs_manual, nullptr);
+        }
         vkDestroyShaderModule(ctx.device, vs, nullptr);
         vkDestroyShaderModule(ctx.device, fs, nullptr);
         vkDestroyShaderModule(ctx.device, fs_yuv, nullptr);
-        return !(ok_rgba && ok_yuv);  // 惯例：true = 失败
+        return !(ok_rgba && ok_yuv && ok_manual);  // 惯例：true = 失败
     }
 
     bool create_target(Target& t, std::string* error) {
@@ -694,7 +840,7 @@ struct VulkanScene::Impl {
         }
         if (vkfail(vkCreateImage(ctx.device, &ii, nullptr, &t.image),
                    "vkCreateImage(target)", error)) {
-            return false;
+            return true;
         }
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(ctx.device, t.image, &req);
@@ -712,14 +858,14 @@ struct VulkanScene::Impl {
         ai.memoryTypeIndex = vkutil::find_memory_type(
             ctx.physical, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             error);
-        if (ai.memoryTypeIndex == UINT32_MAX) return false;
+        if (ai.memoryTypeIndex == UINT32_MAX) return true;
         if (vkfail(vkAllocateMemory(ctx.device, &ai, nullptr, &t.memory),
                    "vkAllocateMemory(target)", error)) {
-            return false;
+            return true;
         }
         if (vkfail(vkBindImageMemory(ctx.device, t.image, t.memory, 0),
                    "vkBindImageMemory(target)", error)) {
-            return false;
+            return true;
         }
         VkImageSubresource sub{ctx.ext_drm_modifier
                                     ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
@@ -741,7 +887,7 @@ struct VulkanScene::Impl {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkfail(vkCreateImageView(ctx.device, &vi, nullptr, &t.view),
                    "vkCreateImageView(target)", error)) {
-            return false;
+            return true;
         }
         VkFramebufferCreateInfo fbi{};
         fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -753,6 +899,75 @@ struct VulkanScene::Impl {
         fbi.layers = 1;
         return vkfail(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &t.fb),
                       "vkCreateFramebuffer(target)", error);
+    }
+
+    void destroy_target(Target& t) {
+        if (t.fb) vkDestroyFramebuffer(ctx.device, t.fb, nullptr);
+        if (t.view) vkDestroyImageView(ctx.device, t.view, nullptr);
+        if (t.image) vkDestroyImage(ctx.device, t.image, nullptr);
+        if (t.memory) vkFreeMemory(ctx.device, t.memory, nullptr);
+        t = {};
+    }
+
+    void destroy_output_pipelines() {
+        if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        pipeline = VK_NULL_HANDLE;
+        for (int i = 0; i < kYuvFormatCount; ++i) {
+            for (int variant = 0; variant < kYuvChromaVariantCount; ++variant) {
+                if (pipeline_yuv[i][variant]) {
+                    vkDestroyPipeline(ctx.device, pipeline_yuv[i][variant], nullptr);
+                    pipeline_yuv[i][variant] = VK_NULL_HANDLE;
+                }
+                if (pipeline_layout_yuv[i][variant]) {
+                    vkDestroyPipelineLayout(
+                        ctx.device, pipeline_layout_yuv[i][variant], nullptr);
+                    pipeline_layout_yuv[i][variant] = VK_NULL_HANDLE;
+                }
+            }
+        }
+        if (pipeline_yuv_manual) {
+            vkDestroyPipeline(ctx.device, pipeline_yuv_manual, nullptr);
+            pipeline_yuv_manual = VK_NULL_HANDLE;
+        }
+        if (pipeline_layout_yuv_manual) {
+            vkDestroyPipelineLayout(ctx.device, pipeline_layout_yuv_manual, nullptr);
+            pipeline_layout_yuv_manual = VK_NULL_HANDLE;
+        }
+        if (pipeline_layout) {
+            vkDestroyPipelineLayout(ctx.device, pipeline_layout, nullptr);
+            pipeline_layout = VK_NULL_HANDLE;
+        }
+    }
+
+    // 原地 HDR10 → SDR 降级：只销毁与输出像素格式绑定的目标、render pass 和
+    // pipeline/layout；保留 dsl/dsl_yuv/dsl_yuv_manual 与 pending/presented Item
+    // （它们的 descriptor 只引用输入图像与场景级 sampler，不依赖输出格式），
+    // 不触碰帧释放回调状态。
+    bool switch_to_sdr(std::string* error) {
+        if (windowed || !hdr_output) {
+            if (error) *error = "当前场景不是 HDR10 直出模式";
+            return false;
+        }
+        vkDeviceWaitIdle(ctx.device);
+        for (Target& t : targets) destroy_target(t);
+        destroy_output_pipelines();
+        if (render_pass) vkDestroyRenderPass(ctx.device, render_pass, nullptr);
+        render_pass = VK_NULL_HANDLE;
+
+        target_format = VK_FORMAT_B8G8R8A8_UNORM;
+        hdr_output = false;
+        if (create_render_pass(target_format, error) || create_pipeline(error) ||
+            create_target(targets[0], error) ||
+            create_target(targets[1], error)) {
+            return false;
+        }
+        fence_in_flight_ = false;
+        fence_signalled_ = false;
+        hdr_content_color = {};
+        has_hdr_content_color = false;
+        hdr_metadata_valid = false;
+        KOP_LOG_WARN(kTag, "HDR10 直出不可用，已原地切换为 SDR（B8G8R8A8）合成目标");
+        return true;
     }
 
 #ifdef KOPMS_SCENE_WINDOW
@@ -1023,6 +1238,7 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
                          "Vulkan 设备不支持 A2B10G10R10 颜色附件，直出回退 SDR");
         }
     }
+    if (s.create_descriptor_layouts(error)) return true;
     if (s.create_render_pass(s.target_format, error)) return true;
     if (s.create_pipeline(error)) return true;
 
@@ -1046,8 +1262,9 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
 
     VkDescriptorPoolSize ps{};
     ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    // 单平面 RGBA 与两平面 YUV 集合均为 1 绑定（immutable 采样器）
-    ps.descriptorCount = 128;
+    // 单平面 RGBA 与转换 YUV 集合为 1 绑定，手动双平面为 2 绑定
+    //（maxSets=64，手动路径最坏 64*2=128，256 留有裕量）
+    ps.descriptorCount = 256;
     VkDescriptorPoolCreateInfo dpi{};
     dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpi.maxSets = 64;
@@ -1077,11 +1294,10 @@ bool VulkanScene::init(const Options& options, GLFWwindow* window, std::string* 
         if (s.swap_format != s.target_format) {
             // 交换链格式与初始 render pass 不兼容：重建 render pass + 管线
             s.target_format = s.swap_format;
-            vkDestroyPipeline(s.ctx.device, s.pipeline, nullptr);
+            s.destroy_output_pipelines();
             vkDestroyRenderPass(s.ctx.device, s.render_pass, nullptr);
-            s.pipeline = VK_NULL_HANDLE;
             s.render_pass = VK_NULL_HANDLE;
-            if (!s.create_render_pass(s.swap_format, error)) return true;
+            if (s.create_render_pass(s.swap_format, error)) return true;
             if (s.create_pipeline(error)) return true;
         }
     } else
@@ -1126,16 +1342,22 @@ void VulkanScene::shutdown() {
     s.last_release_fd = -1;
     if (s.composite_fence) vkDestroyFence(s.ctx.device, s.composite_fence, nullptr);
     if (s.dpool) vkDestroyDescriptorPool(s.ctx.device, s.dpool, nullptr);
-    if (s.pipeline) vkDestroyPipeline(s.ctx.device, s.pipeline, nullptr);
+    s.destroy_output_pipelines();
+    if (s.dsl_yuv_manual)
+        vkDestroyDescriptorSetLayout(s.ctx.device, s.dsl_yuv_manual, nullptr);
+    if (s.manual_sampler_y)
+        vkDestroySampler(s.ctx.device, s.manual_sampler_y, nullptr);
+    if (s.manual_sampler_uv_linear)
+        vkDestroySampler(s.ctx.device, s.manual_sampler_uv_linear, nullptr);
+    if (s.manual_sampler_uv_nearest)
+        vkDestroySampler(s.ctx.device, s.manual_sampler_uv_nearest, nullptr);
+    s.pipeline_yuv_manual = VK_NULL_HANDLE;
+    s.pipeline_layout_yuv_manual = VK_NULL_HANDLE;
+    s.dsl_yuv_manual = VK_NULL_HANDLE;
+    s.manual_sampler_y = s.manual_sampler_uv_linear =
+        s.manual_sampler_uv_nearest = VK_NULL_HANDLE;
     for (int i = 0; i < kYuvFormatCount; ++i) {
         for (int variant = 0; variant < kYuvChromaVariantCount; ++variant) {
-            if (s.pipeline_yuv[i][variant]) {
-                vkDestroyPipeline(s.ctx.device, s.pipeline_yuv[i][variant], nullptr);
-            }
-            if (s.pipeline_layout_yuv[i][variant]) {
-                vkDestroyPipelineLayout(s.ctx.device,
-                                        s.pipeline_layout_yuv[i][variant], nullptr);
-            }
             if (s.dsl_yuv[i][variant]) {
                 vkDestroyDescriptorSetLayout(s.ctx.device, s.dsl_yuv[i][variant], nullptr);
             }
@@ -1145,15 +1367,10 @@ void VulkanScene::shutdown() {
             if (s.ycbcr[i][variant]) {
                 vkDestroySamplerYcbcrConversion(s.ctx.device, s.ycbcr[i][variant], nullptr);
             }
-            s.pipeline_yuv[i][variant] = VK_NULL_HANDLE;
-            s.pipeline_layout_yuv[i][variant] = VK_NULL_HANDLE;
             s.dsl_yuv[i][variant] = VK_NULL_HANDLE;
             s.ycbcr_sampler[i][variant] = VK_NULL_HANDLE;
             s.ycbcr[i][variant] = VK_NULL_HANDLE;
         }
-    }
-    if (s.pipeline_layout) {
-        vkDestroyPipelineLayout(s.ctx.device, s.pipeline_layout, nullptr);
     }
     if (s.dsl) vkDestroyDescriptorSetLayout(s.ctx.device, s.dsl, nullptr);
     if (s.sampler) vkDestroySampler(s.ctx.device, s.sampler, nullptr);
@@ -1161,8 +1378,6 @@ void VulkanScene::shutdown() {
     if (s.cmd_pool) vkDestroyCommandPool(s.ctx.device, s.cmd_pool, nullptr);
     s.composite_fence = VK_NULL_HANDLE;
     s.dpool = VK_NULL_HANDLE;
-    s.pipeline = VK_NULL_HANDLE;
-    s.pipeline_layout = VK_NULL_HANDLE;
     s.dsl = VK_NULL_HANDLE;
     s.sampler = VK_NULL_HANDLE;
     s.render_pass = VK_NULL_HANDLE;
@@ -1296,6 +1511,70 @@ bool VulkanScene::submit(uint64_t window_id, const ImportRequest& request,
         ++s.stats.rejected_frames;
         return false;
     }
+
+    // 两平面 YUV 路径决策（必须在 vkCreateImage 前定好，决定 MUTABLE_FORMAT
+    // 与 VkImageFormatListCreateInfo）：转换路径优先；P010 在该 modifier 上
+    // 缺 YCbCr conversion 特性位（如 Intel ANV）时回退手动双平面采样。
+    bool use_manual = false;
+    VkFilter manual_uv_filter = VK_FILTER_LINEAR;
+    if (is_yuv) {
+        const int fi = item.bits10 ? 1 : 0;
+        const uint64_t mod = request.plane_modifiers[0];
+        // KOPMS_FORCE_MANUAL_YUV：现场排障/跨路径对照用，强制 P010 绕过硬件
+        // YCbCr conversion 走手动双平面路径（不支持手动路径的格式照常处理）。
+        static const bool force_manual_yuv =
+            getenv("KOPMS_FORCE_MANUAL_YUV") != nullptr;
+        bool conv_ok =
+            !(force_manual_yuv && format == kop::vkmanual::kP010Format) &&
+            s.ycbcr_ok && s.ctx.sampler_ycbcr_conversion &&
+            s.ycbcr[fi][chroma_variant] != VK_NULL_HANDLE &&
+            s.dsl_yuv[fi][chroma_variant] != VK_NULL_HANDLE &&
+            s.pipeline_yuv[fi][chroma_variant] != VK_NULL_HANDLE &&
+            modifier_supports_conversion(
+                s.ctx.physical, format, mod, request.plane_count,
+                chroma_variant);
+        if (!conv_ok && format == kop::vkmanual::kP010Format &&
+            request.plane_count == 2 &&
+            s.dsl_yuv_manual != VK_NULL_HANDLE &&
+            s.pipeline_yuv_manual != VK_NULL_HANDLE) {
+            conv_ok = kop::vkmanual::query_p010_manual_support(
+                s.ctx.physical, mod, request.width, request.height,
+                &manual_uv_filter, nullptr, nullptr);
+            use_manual = conv_ok;
+        }
+        if (!conv_ok) {
+            s.destroy_item_resources(&item);
+            if (error) {
+                *error = "场景不支持该 YUV 格式/modifier/色度位置组合";
+            }
+            ++s.stats.rejected_frames;
+            return false;
+        }
+    }
+
+    VkImageFormatListCreateInfo manual_format_list{};
+    if (use_manual) {
+        static const VkFormat kManualViews[2] = {
+            kop::vkmanual::kP010Plane0ViewFormat,
+            kop::vkmanual::kP010Plane1ViewFormat};
+        manual_format_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        manual_format_list.viewFormatCount = 2;
+        manual_format_list.pViewFormats = kManualViews;
+        manual_format_list.pNext = ii.pNext;
+        ii.pNext = &manual_format_list;
+        ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        item.yuv_manual = true;
+        if (!s.manual_yuv_logged) {
+            s.manual_yuv_logged = true;
+            KOP_LOG_INFO(kTag,
+                         "P010 path=manual-2plane（modifier=0x%llx, "
+                         "uv_filter=%s，单平面 Y/UV 视图 + 着色器 YCbCr 重建）",
+                         static_cast<unsigned long long>(
+                             request.plane_modifiers[0]),
+                         manual_uv_filter == VK_FILTER_LINEAR ? "LINEAR"
+                                                              : "NEAREST");
+        }
+    }
     if (vkfail(vkCreateImage(s.ctx.device, &ii, nullptr, &item.image),
                "vkCreateImage(import)", error)) {
         return false;
@@ -1399,12 +1678,54 @@ bool VulkanScene::submit(uint64_t window_id, const ImportRequest& request,
         write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         write.pImageInfo = &dii;
         vkUpdateDescriptorSets(s.ctx.device, 1, &write, 0, nullptr);
-    } else {
-        if (!s.ycbcr_ok) {
+    } else if (item.yuv_manual) {
+        // 手动双平面：PLANE_0（Y）/ PLANE_1（CbCr）单平面视图，非 YCbCr 转换
+        // 格式，无需 VkSamplerYcbcrConversionInfo；普通非 immutable 双采样器。
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = item.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = kop::vkmanual::kP010Plane0ViewFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 1, 0, 1};
+        if (vkfail(vkCreateImageView(s.ctx.device, &vi, nullptr, &item.view),
+                   "vkCreateImageView(yuv manual PLANE_0)", error)) {
             s.destroy_item_resources(&item);
-            if (error) *error = "场景缺 YCbCr 转换支持，无法导入两平面 YUV 帧";
             return false;
         }
+        vi.format = kop::vkmanual::kP010Plane1ViewFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 1, 0, 1};
+        if (vkfail(vkCreateImageView(s.ctx.device, &vi, nullptr, &item.view_uv),
+                   "vkCreateImageView(yuv manual PLANE_1)", error)) {
+            s.destroy_item_resources(&item);
+            return false;
+        }
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = s.dpool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &s.dsl_yuv_manual;
+        if (vkfail(vkAllocateDescriptorSets(s.ctx.device, &dai, &item.dset),
+                   "vkAllocateDescriptorSets(yuv manual)", error)) {
+            s.destroy_item_resources(&item);
+            return false;
+        }
+        VkSampler uv_sampler =
+            manual_uv_filter == VK_FILTER_LINEAR ? s.manual_sampler_uv_linear
+                                                 : s.manual_sampler_uv_nearest;
+        VkDescriptorImageInfo dii[2] = {
+            {s.manual_sampler_y, item.view, VK_IMAGE_LAYOUT_GENERAL},
+            {uv_sampler, item.view_uv, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet write[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            write[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write[i].dstSet = item.dset;
+            write[i].dstBinding = i;
+            write[i].descriptorCount = 1;
+            write[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write[i].pImageInfo = &dii[i];
+        }
+        vkUpdateDescriptorSets(s.ctx.device, 2, write, 0, nullptr);
+    } else {
         const int fi = item.bits10 ? 1 : 0;
         const int variant = item.chroma_variant;
         if (variant < 0 || variant >= kYuvChromaVariantCount ||
@@ -1589,7 +1910,33 @@ bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
         VkRect2D scissor{{li->rect.x, li->rect.y}, {w, h}};
         vkCmdSetViewport(s.cmd, 0, 1, &viewport);
         vkCmdSetScissor(s.cmd, 0, 1, &scissor);
-        if (item.yuv) {
+        if (item.yuv_manual) {
+            vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              s.pipeline_yuv_manual);
+            vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    s.pipeline_layout_yuv_manual, 0, 1,
+                                    &item.dset, 0, nullptr);
+            kop::YuvManualPushConstants pc{};
+            pc.bits10 = item.bits10;
+            pc.matrix = static_cast<int32_t>(item.color.matrix);
+            pc.range = static_cast<int32_t>(item.color.range);
+            pc.transfer = static_cast<int32_t>(item.color.transfer);
+            pc.peak_in = kop::declared_peak_luminance(item.color);
+            pc.out_mode = s.output_mode();
+            pc.primaries = item.has_color_metadata
+                               ? static_cast<int32_t>(item.color.primaries)
+                               : KOPAW_COLOR_PRIMARIES_UNKNOWN;
+            pc.sdr_ref = s.options.display.sdr_white_nits;
+            pc.chroma_dx = kop::vkmanual::chroma_uv_offset(
+                kXChromaSites[item.chroma_variant], item.w);
+            pc.chroma_dy = kop::vkmanual::chroma_uv_offset(
+                kYChromaSites[item.chroma_variant], item.h);
+            if (s.hdr_output && item.has_color_metadata) {
+                s.update_hdr_metadata(item.color);
+            }
+            vkCmdPushConstants(s.cmd, s.pipeline_layout_yuv_manual,
+                               VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        } else if (item.yuv) {
             const int fi = item.bits10 ? 1 : 0;
             const int variant = item.chroma_variant;
             vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1752,10 +2099,23 @@ uint32_t VulkanScene::composite_fourcc() const {
     return 0x34325241u;
 }
 
+uint64_t VulkanScene::composite_modifier() const {
+    if (!inited_ || !impl_) return kDrmFormatModInvalid;
+    return impl_->targets[impl_->cur_target ^ 1u].modifier;
+}
+
 bool VulkanScene::last_hdr_color_metadata(KopawColorMetadata* out) const {
     if (!impl_ || !impl_->has_hdr_content_color || !out) return false;
     *out = impl_->hdr_content_color;
     return true;
+}
+
+bool VulkanScene::downgrade_hdr_to_sdr(std::string* error) {
+    if (!inited_ || !impl_) {
+        if (error) *error = "scene 未初始化";
+        return false;
+    }
+    return impl_->switch_to_sdr(error);
 }
 
 }  // namespace kopms

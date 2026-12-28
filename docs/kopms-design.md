@@ -120,13 +120,50 @@ sRGB OETF，HDR10/auto 使用 PQ 输出路径。DCI-P3、WGC、NTSC 和 ACES 的
 Rec.2020）作为落地映射，不会宣称显示器 EDID 已支持这些色域。
 
 DRM 直出读取 connector 的 EDID blob，解析 CTA-861 HDR Static Metadata Data Block
-（PQ/HLG/Static Metadata Type 1），并检查 `HDR_OUTPUT_METADATA` property 与 primary
-plane 的 AB30 支持。全部满足且请求 Auto/HDR10/HLG 时启用 A2B10G10R10/PQ 10-bit
-合成目标，每次 page-flip 提交 `HDR_OUTPUT_METADATA` blob 与 `Colorspace=BT2020_RGB`；
-元数据优先取帧 mastering/CLL side data，缺省使用 Rec.2020/D65 与
-`display.peak_nits`。任一条件缺失时安全回退 8-bit SDR 并恢复 default colorspace。
-当前直出只有 HDR10/PQ 编码路径，HLG 配置也仅在 sink 声明 PQ 时走 HDR10，否则回退
-SDR。窗口 swapchain 路径仍以 surface 报告的格式/色彩空间能力协商 HDR10。
+（PQ/HLG/Static Metadata Type 1），并检查 `hdr_metadata_ready()`（`HDR_OUTPUT_METADATA`
+property 就绪）与 primary plane 的 `'AB30'`（`0x30334241`）支持；合成目标为
+`VK_FORMAT_A2B10G10R10_UNORM_PACK32`，SDR 为 `'AR24'`（`0x34325241`）/
+`B8G8R8A8_UNORM`。满足条件且请求 Auto/HDR10/HLG 时启用 10-bit PQ 合成目标，每次
+page-flip 同步提交 `Colorspace` 与 `HDR_OUTPUT_METADATA`（SDR 帧也会清回 SDR）：
+
+- **32 字节 blob 与字段顺序**：`HDR_OUTPUT_METADATA` 的内核 UAPI 类型是
+  `struct hdr_output_metadata`（`uint32_t metadata_type` + 26 字节
+  `hdmi_metadata_type1` + 2 字节对齐填充 = **32 字节**），不是裸的 26 字节
+  infoframe；长度不符会被 `drm_property_replace_blob_from_id` 以 `-EINVAL`
+  拒绝。`HdrOutputMetadataBlob` 用 `static_assert` 锁定 32 字节及各字段相对
+  `drm_mode.h` 的偏移（`metadata_type=0` 在 0，`eotf=2`（ST2084）在 4，
+  descriptor 在 5，primaries 在 6..17，白点在 18..21，mastering 亮度在 22..25，
+  `max_cll`/`max_fall` 在 26..29，填充 30..31）。`display_primaries` 顺序是 DRM /
+  HDMI InfoFrame 的 **R, G, B**（注意 HEVC MDCV SEI 与 VAAPI `VAHdrMetaDataHDR10`
+  是 G, B, R，KOPAW ABI `KopawHdrMetadata` 与 FFmpeg `AVMasteringDisplayMetadata`
+  已是 R, G, B）。单位：色度坐标 `0.00002`，mastering max 为 `1 cd/m²`（ABI
+  milli-cd/m² `/1000`），mastering min 为 `0.0001 cd/m²`（ABI milli-cd/m² `×10`
+  并截断到 `uint16_t`），MaxCLL/MaxFALL 为 `1 cd/m²`。把 `HDR_OUTPUT_METADATA`
+  属性值设为 **blob ID `0`** 即清除 blob（内核将属性清为 NULL）。
+- **Colorspace 枚举按名称取值**：DRM 枚举属性的枚举下标不等于 UAPI 枚举值
+  （如 i915 的 `BT2020_RGB` 下标为 8、`.value` 为 9，`Default` 值为 0），必须遍历
+  `property->enums[i]` 按 `name` 取 `enums[i].value`
+  （`colorspace_enum_value_from_list` / `property_enum_value`），找不到时回退
+  `Default=0` / `BT2020_RGB=9`。
+- **元数据跨项/跨字段合并**：`merge_frame_hdr_metadata` 按 MDCV 原色组（要求白点
+  非零）、MDCV 亮度（要求 `max_luminance > 0`）和 CLL（要求 `max_cll > 0`）三个
+  独立块合并到场景累计的 `hdr_content_color`。不携带 HDR side data 的 SDR 层
+  （如 OSD 窗口）不会覆盖视频的 mastering 元数据，只带 CLL 或只带亮度的部分
+  MDCV 也不会把另一组清零。窗口路径 `vkSetHdrMetadataEXT` 同样基于合并后的
+  累计值，无 CLL 时以 mastering max 填充。
+- **安全上线与原地 SDR 降级**：首个 HDR10 flip 先 `DRM_MODE_ATOMIC_TEST_ONLY`
+  （失败则再测 `TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET`，若后者通过则后续
+  HDR commit 均带 `ALLOW_MODESET`），通过后才真正 `NONBLOCK | PAGE_FLIP_EVENT`
+  提交。直出 `page_flip` 非 pending 失败或合成结果导入失败时，若仍处于 HDR 模式，
+  compositor 调用 `VulkanScene::downgrade_hdr_to_sdr`（内部 `switch_to_sdr`）
+  原地重建 `B8G8R8A8` 目标、render pass 与全部输出管线（保留 DSL/sampler、
+  pending Item 的描述符和帧释放契约），清空退避计时立即按 SDR 重新呈现，避免
+  HDR 扫描被内核拒绝后无限退避黑屏。SDR 或 bootstrap modeset 一律提交
+  `Colorspace=Default` 与 `HDR_OUTPUT_METADATA=0`，消除前一 DRM master（如 KWin
+  HDR 桌面）残留的 HDR 信号。`composite_modifier()`（LINEAR=0 或
+  `kDrmFormatModInvalid`）随合成结果传给 `DrmDmabufImportRequest`。
+- 当前直出只有 HDR10/PQ 编码路径，HLG 配置也仅在 sink 声明 PQ 时走 HDR10，否则回退
+  SDR。窗口 swapchain 路径仍以 surface 报告的格式/色彩空间能力协商 HDR10。
 
 ### 帧色彩契约（KOPAW ABI 5.3 / BUS minor 1.2）
 
@@ -256,9 +293,10 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
   可提交的 atomic output。
 - `DrmKmsSession::test_modeset()` 生成 mode blob 并使用 `DRM_MODE_ATOMIC_TEST_ONLY`；
   `modeset()` 使用 `ALLOW_MODESET`，`disable_output()` 先关闭 CRTC/plane 再释放
-  framebuffer。`page_flip()` 更新 primary plane 的 `FB_ID`，启用 HDR10 时同时提交
-  `HDR_OUTPUT_METADATA` blob 与 `HDR_OUTPUT_METADATA`/`Colorspace` connector property，
-  并通过 `drmHandleEvent()` 转发完成回调。
+  framebuffer。`page_flip()` 更新 primary plane 的 `FB_ID`，每次 flip 同步提交
+  `HDR_OUTPUT_METADATA`（HDR 为 32 字节新 blob，SDR 为 `0`）与 `Colorspace`
+  （按枚举名解析出的 `BT2020_RGB` 或 `Default`），并通过 `drmHandleEvent()` 转发
+  完成回调；HDR 首次提交前先做 `TEST_ONLY`（必要时带 `ALLOW_MODESET`）验证。
 - 所有提交 API 都要求当前 session 已打开、在自己的 fd 上启用 atomic capability 并已
   显式取得 DRM master。它们只由显式 direct-DRM 启动路径调用，默认 nested compositor
   不会取得 master；本机未进行真实 page-flip/HDR monitor 验证，仅完成真实 i915
@@ -355,24 +393,49 @@ DRM 直出模式
 - `VulkanScene::submit` 支持单对象、双平面 NV12（8-bit）和 P010（10-bit）DMA-BUF；
   描述符当前要求两个平面 fd 相同。格式、planes、offset、stride 和 modifier 仍经
   `KopmsFrameDescriptor`/Wayland dmabuf 的原有入口传递。
-- Vulkan 的 YCbCr conversion 以 RGB identity 模型完成平面提取与色度上采样；
-  RGB identity 不做 YCbCr→RGB 运算，采样返回的是格式通道的原序，对
-  `G8_B8R8`/`G10X6_B10X6R10X6` 两平面格式即 `(Cr, Y, Cb)`（R、B 取自 chroma
-  平面，G 取自 luma 平面），由 `nv12.frag` 先重排为 (Y, Cb, Cr) 再应用矩阵。
-  `nv12.frag` 由 push constant 接收位深、显式 matrix 和 range，再应用
-  YCbCr→RGB 矩阵。矩阵不再由高度阈值推断：BT.601、BT.709 和 BT.2020 NCL
-  分别使用帧色彩 tail 指定的模型，limited/full 也由 tail 指定。KOPAW 本地
-  Vulkan 渲染器则把同一元数据映射到 `VkSamplerYcbcrConversion`；两条路径的
-  采样实现不同，但共享“不猜测色彩”的契约。
-- `chroma_location` 选择 immutable sampler 的 midpoint/cosited 变体；unknown
-  位置保持 midpoint。当前 bottom/bottom-left 色度位置及 BT.2020 constant-
-  luminance 尚无对应重建 shader，会拒收原生帧并触发 CPU fallback。
-- YUV 导入需要场景设备具备 YCbCr conversion；有 modifier 时还依赖 DRM modifier
-  导入能力。导入前会再次以实际 format/modifier 查询设备支持，并把 image
-  requirements 与 `vkGetMemoryFdPropertiesKHR` 的 memoryTypeBits 取交集；任何
-  Vulkan 创建、分配、绑定或视图失败都视为该帧原生导入失败。acquire sync-fence
-  在导入前有界等待；VAAPI 导出帧已由生产端 `vaSyncSurface` 同步，因此携带
-  `KOPAW_SYNC_FENCE_NONE`。
+- YUV 导入优先走 Vulkan YCbCr conversion（`RGB_IDENTITY` 模型，硬件只做平面提取
+  与色度上采样，不做 YCbCr→RGB，也不做范围扩展；采样返回格式通道原序，对
+  `G8_B8R8`/`G10X6_B10X6R10X6` 即 `texture().rgb == (Cr, Y, Cb)`），由
+  `nv12.frag` 取 `y_raw=s.g`、`u_raw=s.b`（Cb）、`v_raw=s.r`（Cr）后按显式
+  `matrix/range` 重建。`nv12.frag` 与手动回退 `quad_yuv_manual.frag` 共用同一套
+  精确 KDF 数学：窄范围 `y=(y_raw*q-yb)/ys`、`u=(cb_raw*q-cz)/(2*cs)`（10bit
+  `yb=64, ys=876, cz=512, cs=448`，8bit `16/219/128/112`），全范围 `y=y_raw`、
+  `u=cb_raw - 2^(n-1)/(2^n-1)`（注意全范围中点是 `512/1023` 或 `128/255`，不是
+  精确 `0.5`），矩阵用 `2(1-Kr)`/`2(1-Kb)`/`kg` 标准系数（BT.601
+  `Kr=0.299,Kb=0.114`；BT.709 `0.2126,0.0722`；BT.2020 NCL `0.2627,0.0593`），
+  最后经 `clamp(kopaw_apply_color_out(...), 0, 1)` 输出（修复了旧版色度二次
+  放大与全范围中点偏差）。矩阵和 range 从不按高度猜测。
+- **P010 按 modifier 能力门控与手动双平面回退**：以 `VK_IMAGE_TILING_DRM_FORMAT_
+  MODIFIER_EXT` 创建的图像必须检查 `VkDrmFormatModifierPropertiesEXT::
+  drmFormatModifierTilingFeatures`，不能只看 `optimalTilingFeatures`
+  （`modifier_supports_conversion` 逐 modifier 核对 `SAMPLED_IMAGE`、对应
+  chroma variant 的 MIDPOINT/COSITED 位，以及 `create_ycbcr` 选 LINEAR chromaFilter
+  时该 modifier 的 `SAMPLED_IMAGE_FILTER_LINEAR`）。当转换路径不满足而格式为
+  P010 时（典型如 Intel ANV 的 P010 modifier 只有 `0x1d001` 特性位），
+  `submit` 在 `vkCreateImage` 前选定 `item.yuv_manual`：创建 `MUTABLE_FORMAT` +
+  `VkImageFormatListCreateInfo`（`R10X6_UNORM_PACK16`、`R10X6G10X6_UNORM_2PACK16`），
+  建 PLANE_0 / PLANE_1 两个单平面视图（非 YCbCr 格式、不挂 conversion，符合规范
+  且不需要 `VkSamplerYcbcrConversion`），写入 `dsl_yuv_manual` 的 2 个非 immutable
+  描述符（binding 0 = Y NEAREST；binding 1 = UV，按 `query_p010_manual_support`
+  选择 `manual_sampler_uv_linear` 或 `manual_sampler_uv_nearest`），以
+  `VK_IMAGE_LAYOUT_GENERAL` 采样（`COLOR_BIT` aspect 做 `UNDEFINED→GENERAL`
+  转换），绘制绑定 `pipeline_yuv_manual` 并 push 40 字节
+  `YuvManualPushConstants`（`chroma_dx/dy` 由 `kXChromaSites`/`kYChromaSites`
+  与源 `item.w/item.h` 计算）。`KOPMS_FORCE_MANUAL_YUV=1` 环境变量可强制 P010
+  绕过转换路径，便于在 NVIDIA 等转换正常的 GPU 上做跨路径对照和现场排障。
+- `chroma_location` 支持 center（variant 0，mid/mid）、left（variant 1，
+  cosited/mid）、top（variant 2，mid/cosited）、topleft（variant 3，
+  cosited/cosited）；unknown 位置保持 midpoint。bottom/bottom-left 色度位置及
+  BT.2020 constant-luminance 尚无对应重建 shader，会拒收原生帧并触发 CPU
+  fallback。转换路径走 4 变体 immutable sampler，手动路径的相位偏移统一在
+  着色器按 variant 精确处理。
+- YUV 导入需要场景设备具备 DMA-BUF / DRM modifier 导入能力；转换路径额外要求
+  `ctx.sampler_ycbcr_conversion`（`vk_util` 已在 `VkDeviceCreateInfo.pNext` 链中
+  启用该 feature）以及对应 modifier 的转换特性位，P010 可回退到手动双平面。
+  导入前会把 image requirements 与 `vkGetMemoryFdPropertiesKHR` 的
+  memoryTypeBits 取交集；任何 Vulkan 创建、分配、绑定或视图失败都视为该帧原生
+  导入失败。acquire sync-fence 在导入前有界等待；VAAPI 导出帧已由生产端
+  `vaSyncSurface` 同步，因此携带 `KOPAW_SYNC_FENCE_NONE`。
 
 能力协商（协议 minor 1.2，32 字节头/双 lane/SCM_RIGHTS 不变）：
 
@@ -387,7 +450,8 @@ DRM 直出模式
   native 帧目标，会话断开自动解绑。
 
 启动时能力交集决定是否打开原生输出：KOPAW Vulkan backend 仅在实际具备
-YCbCr、DMA-BUF、DRM modifier 和 fd-properties 能力时报告 NV12/P010 mask；
+YCbCr 转换或 P010 手动双平面采样、DMA-BUF、DRM modifier 和 fd-properties 能力
+时报告对应 NV12/P010 mask；
 `KopmsSinkNode` 还要求 BUS 协商 DMABUF、FRAME_RELEASE、MODIFIERS 和 COLOR_METADATA。
 每一帧仍会检查具体 modifier、平面布局和色彩值，不能把启动 mask 当作导入成功保证。
 如果本地 Vulkan 导入失败，RenderNode 丢弃失败帧并通知 VideoDecoderNode 关闭
@@ -395,12 +459,26 @@ native output，后续帧回到 CPU；如果 KOPMS 场景拒绝 BUS 原生帧，
 `FRAME_RELEASE_REJECTED` 通知 sink，sink 执行同一回退。回压拒收使用
 `FRAME_RELEASE_DROPPED`，不应误判为设备导入失败。
 
-已知边界：多平面图像目前只接受单对象双平面 NV12/P010；VAAPI 以外的原生表面
+补充的资源/返回值一致性约定：`create_target` / `create_render_pass` /
+`create_pipeline` / `create_descriptor_layouts` 均为 `true` = 失败（
+`create_target` 早期中间错误误写 `return false` 已修正）；`build_pipeline`
+返回 `true` = 成功，`create_ycbcr` 返回 `bool available`。共享的 DSL、非
+immutable 采样器与 `VkSamplerYcbcrConversion` 在 `init` 时经
+`create_descriptor_layouts` 只建一次；与输出像素格式绑定的 pipeline/layout
+由 `destroy_output_pipelines()` 统一销毁，供 `switch_to_sdr`、窗口
+swapchain 格式不兼容重建（同时修复了旧代码只销毁 `s.pipeline` 导致 YUV 管线
+泄漏及 `!create_render_pass` 反转判断的问题）和 `shutdown` 复用，避免二次销毁。
+
+已知边界：多平面图像目前只接受单对象双平面 NV12/P010；NV12 在缺少对应 modifier
+转换特性位时暂不使用手动路径（手动回退当前仅覆盖 P010）。VAAPI 以外的原生表面
 格式需新增 exporter 和能力位后才能直通。CUDA/CUVID 当前不伪造 DMA-BUF 能力，
 原生导出需要 CUDA-EGL/DMA-BUF interop，暂时走 CPU 软拷贝。Wayland
 `linux-dmabuf` bridge 当前公布 RGBA 格式；它没有色彩管理 tail，YUV 原生帧应从
-BUS 入口提交。窗口模式 swapchain 为串行呈现（M4 验证基线）；DRM 直出的真机
-flip 验证需要 logind 会话或 vkms。
+BUS 入口提交。窗口模式 swapchain 为串行呈现（M4 验证基线）。DRM 直出的物理
+page-flip 与真实 HDR 显示器扫描验证仍未在本机完成：当前 KWin Wayland 会话持有
+`card1` DRM master，`card1-eDP-1` 内屏 EDID 仅声明 SDR（无 PQ），`vkms` 未加载，
+因此 HDR 直出的验证目前限于真实 EDID/属性只读探测、离屏 AB30 像素回读与 SDR
+降级回归。
 
 ## 验证
 
@@ -420,9 +498,23 @@ BUS2LAYER 与 M3/M4 协议自测不依赖 X11/GPU（Vulkan 回环测试无 DMA-B
 ./build/relwithdebinfo/kopms/kopms-vk-nv12-scene-test
 ```
 
-`kopms-vk-nv12-scene-test` 创建实际的 LINEAR NV12 DMA-BUF，经与 BUS 相同的
-`VulkanScene` 导入/合成路径回读显式色彩 metadata 指定的 BT.601 limited 结果；
-没有 DMA-BUF/YCbCr 能力的驱动以退出码 77 跳过。
+`kopms-vk-nv12-scene-test` 在真实 Vulkan 设备（经独立 producer/reader 设备导出
+与回读）上覆盖：
+
+1. 实际 LINEAR NV12 DMA-BUF 经 `VulkanScene` 导入/合成的 BT.601 limited SDR
+   四探针（暗/亮）与 BT.2020 PQ→SDR 色调映射两探针，以及离屏 HDR10 AB30 合成
+   像素回读（与 `nv12.frag` 同公式的 CPU 参考逐像素比对，容差内校验 PQ 编码与
+   alpha=3）、mastering/CLL 元数据合并和 SDR 原地降级；
+2. NV12 上下半屏非对称色块测试，专门捕获 `quad.vert` / 色度站点导致的上下颠倒；
+3. 非中性色度 P010 源（`PLANE_0`/`PLANE_1` 拷贝填充）覆盖 BT.2020 limited PQ
+   `LEFT` / `CENTER` 和 BT.2020 full BT.709 `TOPLEFT` 三组 SDR 全屏渲染的
+   多内点 CPU 参考比对（含双线性 UV 与色度相位偏移），以及 P010 HDR10 AB30
+   直出回读和 `max_cll/max_fall` 元数据透传。
+
+无 DMA-BUF/DRM modifier 基础能力的驱动以退出码 77 跳过。在混合显卡机器上可用
+`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.x86_64.json` 强制走 Intel
+ANV（自然触发 `path=manual-2plane`），或在 NVIDIA 上加 `KOPMS_FORCE_MANUAL_YUV=1`
+交叉验证手动路径。
 
 零拷贝基准（五项指标，JSON 输出）：
 

@@ -95,6 +95,9 @@ struct DrmKmsPropertySet {
     // 可选 connector HDR property；0 表示驱动/连接器不暴露该 property。
     uint32_t connector_hdr_output_metadata = 0;
     uint32_t connector_colorspace = 0;
+    // 从 Colorspace 属性的枚举表按名称解析出的实际枚举值（不是枚举下标）。
+    uint32_t connector_colorspace_default = 0;
+    uint32_t connector_colorspace_bt2020_rgb = 9;
 
     bool modeset_ready() const noexcept;
     bool hdr_metadata_ready() const noexcept {
@@ -195,6 +198,9 @@ private:
     bool master_ = false;
     bool atomic_enabled_ = false;
     bool page_flip_pending_ = false;
+    // 首个 HDR10 原子请求先经 TEST_ONLY 验证；通过后后续 flip 直接提交。
+    bool hdr_commit_validated_ = false;
+    bool hdr_allow_modeset_ = false;
     std::function<void()> page_flip_handler_;
 };
 

@@ -105,7 +105,8 @@ if(KOPAW_BUILD_VULKAN)
             -DOUT_FILE=${GEN_DIR}/shaders_embed.cpp
             -P ${CMAKE_SOURCE_DIR}/cmake/EmbedShaders.cmake
         DEPENDS glslang-standalone ${SHADER_DIR}/quad.vert ${SHADER_DIR}/quad.frag
-                ${SHADER_DIR}/nv12.frag ${SHADER_DIR}/color.glsl
+                ${SHADER_DIR}/nv12.frag ${SHADER_DIR}/quad_yuv_manual.frag
+                ${SHADER_DIR}/color.glsl
         VERBATIM
     )
     target_sources(kopaw-modules PRIVATE ${GEN_DIR}/shaders_embed.cpp)
@@ -197,6 +198,7 @@ if(BUILD_TESTING)
         target_include_directories(kopaw-vk-ycbcr-test PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/modules
             ${CMAKE_CURRENT_SOURCE_DIR}/abi/include
+            ${CMAKE_SOURCE_DIR}/common/include
             ${Vulkan_INCLUDE_DIRS})
         add_test(NAME kopaw-vk-ycbcr COMMAND kopaw-vk-ycbcr-test)
 

@@ -151,6 +151,21 @@ bool run_atomic_validation_tests() {
                 "complete atomic output was rejected")) {
         return false;
     }
+    if (!expect(snapshot.properties.connector_colorspace_default == 0 &&
+                    snapshot.properties.connector_colorspace_bt2020_rgb == 9 &&
+                    !snapshot.properties.hdr_metadata_ready(),
+                "Colorspace default/BT2020_RGB resolved values wrong")) {
+        return false;
+    }
+    kopms::DrmKmsPropertySet cs_props = snapshot.properties;
+    cs_props.connector_colorspace = 866;
+    cs_props.connector_colorspace_default = 0;
+    cs_props.connector_colorspace_bt2020_rgb = 9;
+    if (!expect(cs_props.connector_colorspace_bt2020_rgb !=
+                    cs_props.connector_colorspace,
+                "Colorspace UAPI enum value must be decoupled from property id")) {
+        return false;
+    }
 
     kopms::DrmKmsSnapshot bad = snapshot;
     bad.atomic = false;

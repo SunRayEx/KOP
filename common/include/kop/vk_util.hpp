@@ -36,6 +36,10 @@ struct DeviceContext {
     bool ext_drm_modifier = false;
     bool ext_dma_buf = false;
     bool ext_fence_fd = false;
+    // VkPhysicalDeviceSamplerYcbcrConversionFeatures::samplerYcbcrConversion
+    // 物理设备支持且已在 VkDevice 上启用。调用 vkCreateSamplerYcbcrConversion
+    // 前必须确认它为 true（VUID-vkCreateSamplerYcbcrConversion-ycbcr-00907）。
+    bool sampler_ycbcr_conversion = false;
     std::string device_name;
     // VK_KHR_external_memory_capabilities 设备 UUID：跨 VkDevice 导入 DMA-BUF
     // 时用来核对导出侧与导入侧是否同一张物理卡。

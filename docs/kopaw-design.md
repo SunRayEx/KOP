@@ -215,14 +215,59 @@ test_media.mkv (mpeg4+mp2)
 
 ### Vulkan YCbCr 渲染
 
-KOPAW 的 NV12/P010 原生帧使用 `VkSamplerYcbcrConversion` 完成有限范围量化、
-色度重建和 YCbCr→RGB，随后与 RGBA 共用 `quad.frag`；KOPAW 不再使用
-`nv12.frag` 的位深/矩阵 push constants。该着色器仍会被嵌入，因为 KOPMS 使用
-RGB identity 的 YCbCr 转换提取/上采样平面，再在 shader 中应用矩阵。
+KOPAW 的 NV12/P010 原生帧优先使用 `VkSamplerYcbcrConversion`（`YCBCR_601/709/2020`
+模型，硬件完成范围扩展、色度上采样和 YCbCr→RGB）配合 `quad.frag` 输出；KOPAW 本地
+不使用 `nv12.frag`。该着色器仍会被嵌入，因为 KOPMS 使用 RGB identity 的 YCbCr
+转换提取/上采样平面，再在 `nv12.frag` 中应用矩阵。
 帧 ABI（5.3）携带完整 `KopawColorMetadata`，两条渲染路径都按帧声明的
 传递函数走 EOTF → 色调映射 → sRGB OETF（共享 `shaders/color.glsl` 与
 `common/include/kop/color_pipeline.hpp`）；transfer 未声明时直通。渲染器
 不得根据宽高推断矩阵或范围。
+
+**P010 手动双平面回退（`path=manual-2plane`）**：部分 Mesa 驱动（典型为 Intel
+ANV 的 P010 格式 `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`）的
+`drmFormatModifierTilingFeatures` 只有 `0x1d001`（`SAMPLED_IMAGE`、
+`TRANSFER_*`、`SAMPLED_IMAGE_FILTER_LINEAR`），没有
+`MIDPOINT/COSITED_CHROMA_SAMPLES` 和 `YCBCR_CONVERSION_LINEAR_FILTER`。
+此时为 P010 创建带 `VkSamplerYcbcrConversion` 的 `COLOR` 视图违反规范
+（VUID-01650/01651/01652 系列），`VkSamplerYcbcrConversion` 的
+`ycbcr-00907` 门控也不允许在 feature 未启用时强建转换对象。合规零拷贝做法是
+按多平面表单平面视图规则绕过 YCbCr 转换：
+
+- 能力查询封装在 header-only `common/include/kop/vk_yuv_manual.hpp`
+  （`namespace kop::vkmanual`，供 KOPAW 与 KOPMS 共用）。先查转换路径，P010
+  转换不可用且 `query_p010_manual_support` 通过时置 `YcbcrConfig::manual_planes`
+  （NV12 暂不走手动回退），日志打印 `path=manual-2plane`。
+- `VkImageCreateInfo` 置 `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`，`pNext` 依次挂
+  `VkImageFormatListCreateInfo`（2 个视图格式，位于 `VkExternalMemoryImageCreateInfo`
+  / `VkImageDrmFormatModifierExplicitCreateInfoEXT` 之前）以满足
+  VUID-02353；`usage` 只需 `SAMPLED`（不置 `DISJOINT`，`vkGetImageMemoryRequirements`
+  按整图一次分配绑定）。
+- 分别用 `VK_IMAGE_ASPECT_PLANE_0_BIT` + `VK_FORMAT_R10X6_UNORM_PACK16` 和
+  `VK_IMAGE_ASPECT_PLANE_1_BIT` + `VK_FORMAT_R10X6G10X6_UNORM_2PACK16` 建
+  两个单平面视图（identity swizzle，不挂 `VkSamplerYcbcrConversionInfo`）。
+  两者不是 Table 24 的 YCbCr 格式，采样直接返回 `code10/1023` 的 UNORM，
+  plane 1 的 `.r` = Cb、`.g` = Cr。Y 用 NEAREST 采样器，UV 用 LINEAR（modifier
+  支持 `SAMPLED_IMAGE_FILTER_LINEAR` 时）或 NEAREST。
+- `quad_yuv_manual.frag`（40 字节 `kop::YuvManualPushConstants`）在着色器内
+  完成色度站点相位偏移（`chroma_dx/dy`：MIDPOINT=0，COSITED_EVEN=`0.5/W`、
+  `0.5/H`，`W/H` 为源帧宽高，与 letterbox 无关）、limited/full range 扩展
+  （full 色度中点 `2^(n-1)/(2^n-1)`）和精确 KDF 逆矩阵，再调用 `color.glsl` 的
+  `kopaw_apply_color_out` 并 `clamp(0,1)`。该公式与硬件转换模型在 Intel ANV
+  实测误差 `< 1 LSB/1023`，也是 KOPMS `nv12.frag` 的同一套数学。
+- 非 disjoint 多平面图像的 `VkImageMemoryBarrier` 的 `aspectMask` 必须为
+  `VK_IMAGE_ASPECT_COLOR_BIT`（VUID-VkImageMemoryBarrier-image-09242），
+  不能写 `PLANE_0_BIT | PLANE_1_BIT`。`Imported::view_uv` 随 `destroy_imported`
+  在视图/图像/内存销毁序列中一并释放。
+- 所有创建 `VkSamplerYcbcrConversion` 的设备（`vk_util::pick_and_create_device`、
+  KOPAW `VulkanBackend`、KOPMS `vk_scene`）在 `VkDeviceCreateInfo.pNext` 链
+  `VkPhysicalDeviceSamplerYcbcrConversionFeatures` 显式启用
+  `samplerYcbcrConversion`；不支持该 feature 时 `DeviceContext::
+  sampler_ycbcr_conversion=false`，KOPMS `create_ycbcr` 提前跳过而仍可走 P010
+  手动路径。
+- `shaders/quad.vert` 的 `uv = pos`（不再做 `1.0 - pos.y` 翻转）：Vulkan 正高度
+  viewport 下 NDC `y=-1` 对应 framebuffer 第 0 行，与源图像 `uv.y=0` 同向；旧的
+  OpenGL 式翻转会使 Vulkan 输出上下颠倒。
 
 输出端两种模式由 push constant 的 `out_mode` 选择（前 20 字节布局不变，SDR
 消费端按原样填充即可）：
@@ -245,6 +290,8 @@ MaxCLL 和 MaxFALL。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在�
   conversion；DMA-BUF、DRM modifier、foreign queue 扩展缺失时仍可渲染 CPU RGBA。
 - 按实际格式与 DRM modifier 查询采样、色度位置和外部内存导入能力，优先
   midpoint 与线性过滤，能力不足时选择 cosited/nearest；NV12 与 P010 独立判断。
+  `dmabuf_format_mask` 在 P010 仅具备手动双平面能力（无 YCbCr 转换）时同样开放
+  P010，使解码器仍能原生零拷贝输出。
 - 按格式、modifier、BT.601/709 矩阵缓存转换对象、immutable sampler、布局、
   管线及描述符池。池容量使用驱动报告的 `combinedImageSamplerDescriptorCount`，
   交换链重建时同步重建 RGBA 和已缓存的 YCbCr 管线。
@@ -255,8 +302,22 @@ MaxCLL 和 MaxFALL。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在�
 - 每个飞行槽位持有原始帧引用，等待该槽位 fence 后释放，避免解码表面在 GPU
   采样结束前被回收。图像通过 GENERAL 布局与 foreign queue ownership 转移交接。
 
+FFmpeg 侧 side data → ABI 转换（`modules/ffmpeg/color_metadata.cpp`）也做了
+防污染门控：`AVContentLightMetadata.MaxCLL == 0` 视为 CTA-861“未指定”而不置
+`KOPAW_HDR_FLAG_CONTENT_LIGHT`（x265 未配 `max-cll` 时会发 `(0,0)` 占位 SEI）；
+`AVMasteringDisplayMetadata` 的 `has_primaries` 与 `has_luminance` 独立处理，
+只有 `white_point` 非零的完整原色组才写 `display_primaries`/`white_point`，避免
+部分 MDCV SEI 把另一组有效数据清零。亮度字段在 ABI 中统一为 milli-cd/m²
+（`0.001 cd/m²`），原色/白点坐标为 100000 刻度，原色顺序 R, G, B。
+
 回归检查：`cmake --build --preset relwithdebinfo --target kopaw-vk-ycbcr-test`
-和 `ctest --test-dir build/relwithdebinfo -R '^kopaw-vk-ycbcr$' --output-on-failure`。
+和 `ctest --test-dir build/relwithdebinfo -R '^kopaw-vk-ycbcr$' --output-on-failure`
+（覆盖转换优先、P010 手动回退的 `VkImageFormatListCreateInfo`/`MUTABLE_FORMAT`
+创建参数、双单平面视图格式、plane aspect 与非 disjoint `COLOR_BIT` barrier）。
+KOPMS 端到端像素回归 `kopms-vk-nv12-scene` 覆盖 NV12 垂直非对称方向探针、P010
+非中性色度在 LEFT/CENTER/TOPLEFT 与有限/全范围下的逐像素 CPU 参考比对以及
+P010 HDR10 AB30 输出；`KOPMS_FORCE_MANUAL_YUV=1` 可在支持转换的 GPU（如 NVIDIA）
+上强制 P010 走手动路径做跨路径对照。
 CUDA 导出回归：`ctest --test-dir build/relwithdebinfo -R '^kopaw-cuda-export$'
 --output-on-failure`（合成 CUDA NV12/P010 帧 → 导出 → 同卡 Vulkan 导入回读逐字节
 比对，覆盖槽位池、分辨率切换回收、导出器先于在飞帧销毁与 fd 不泄漏；无 NVIDIA

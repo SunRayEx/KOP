@@ -119,7 +119,10 @@ void copy_mastering_display(const AVFrame* frame, KopawColorMetadata* color) {
 
     const auto* metadata =
         reinterpret_cast<const AVMasteringDisplayMetadata*>(side_data->data);
-    if (metadata->has_primaries) {
+    // has_primaries 与 has_luminance 相互独立：部分 MDCV SEI 只携带其中一组，
+    // 不能把未声明的一组 0 值写进有效原色/白点或亮度。
+    if (metadata->has_primaries && metadata->white_point[0].num > 0 &&
+        metadata->white_point[1].num > 0) {
         for (size_t primary = 0; primary < 3; ++primary) {
             for (size_t coordinate = 0; coordinate < 2; ++coordinate) {
                 color->hdr.display_primaries[primary * 2 + coordinate] =
@@ -148,6 +151,9 @@ void copy_content_light(const AVFrame* frame, KopawColorMetadata* color) {
     if (!side_data || side_data->size < sizeof(AVContentLightMetadata)) return;
     const auto* metadata =
         reinterpret_cast<const AVContentLightMetadata*>(side_data->data);
+    // CTA-861 中 MaxCLL=0 表示未指定；x265 在未配置 max-cll 时默认就会发送
+    // (0,0) 的占位 CLL SEI。不能把 0 当作有效声明覆盖下游的默认亮度锚点。
+    if (metadata->MaxCLL == 0) return;
     color->hdr.max_cll = metadata->MaxCLL;
     color->hdr.max_fall = metadata->MaxFALL;
     color->hdr.flags |= KOPAW_HDR_FLAG_CONTENT_LIGHT;

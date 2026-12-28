@@ -47,7 +47,7 @@ private:
     void update_hdr_metadata(const KopawColorMetadata* color);
     bool create_pipeline(std::string* error);
     bool build_pipeline(VkPipelineLayout layout, VkPipeline* pipeline,
-                        std::string* error);
+                        std::string* error, bool manual_yuv = false);
     bool create_descriptors(std::string* error);
     bool create_sync_and_commands(std::string* error);
     bool ensure_texture(uint32_t w, uint32_t h, std::string* error);
@@ -61,14 +61,16 @@ private:
     struct Imported {
         VkImage img = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;     // 整图 COLOR（转换路径）或 PLANE_0（手动路径）
+        VkImageView view_uv = VK_NULL_HANDLE;  // 手动路径 PLANE_1 单平面视图
         uint32_t w = 0, h = 0;
         KopawFrame* frame = nullptr;
     };
     struct YuvPipeline {
         YcbcrConfig config;
         VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
-        VkSampler sampler = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;    // 转换路径 immutable；手动路径 UV 采样器
+        VkSampler sampler_y = VK_NULL_HANDLE;  // 手动路径 Y 采样器（NEAREST）
         VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;

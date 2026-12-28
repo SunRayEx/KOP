@@ -181,8 +181,24 @@ bool pick_and_create_device(
         }
     }
 
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_supported{};
+    ycbcr_supported.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &ycbcr_supported;
+    vkGetPhysicalDeviceFeatures2(best, &features);
+    ctx->sampler_ycbcr_conversion =
+        ycbcr_supported.samplerYcbcrConversion == VK_TRUE;
+
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_enable{};
+    ycbcr_enable.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    ycbcr_enable.samplerYcbcrConversion = VK_TRUE;
+
     VkDeviceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    if (ctx->sampler_ycbcr_conversion) ci.pNext = &ycbcr_enable;
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &queue;
     ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());

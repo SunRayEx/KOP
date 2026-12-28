@@ -26,9 +26,14 @@ KOPAW 仍是系统的第一优先级。
   回压，present/fence（直出为 page-flip）完成后才释放。不会复用 M1 的 CPU
   `wl_shm` buffer。
 - BUS 入口支持 RGBA 与单对象双平面 NV12/P010 DMA-BUF；KOPAW 的 VAAPI 原生帧可由
-  `KopmsSinkNode` 直接提交。YUV 路径用 YCbCr conversion 提取/上采样平面，
-  `nv12.frag` 根据帧携带的 matrix/range 显式完成 BT.601、BT.709 或 BT.2020 NCL
-  转换，不按高度猜测色彩。Wayland linux-dmabuf bridge 当前公布 RGBA 格式；
+  `KopmsSinkNode` 直接提交。YUV 路径优先用 YCbCr conversion（`RGB_IDENTITY`）
+  提取/上采样平面，`nv12.frag` 根据帧携带的 matrix/range 按精确 KDF 系数显式完成
+  BT.601、BT.709 或 BT.2020 NCL 转换；P010 在具体 modifier 缺少转换特性位时
+  （如 Intel ANV 的 `0x1d001`）自动回退 PLANE_0/PLANE_1 单平面视图
+  （`R10X6`/`R10X6G10X6`）+ `quad_yuv_manual.frag` 的手动双平面零拷贝路径
+  （`path=manual-2plane`，支持 center/left/top/topleft 色度相位偏移）。排障或
+  跨路径对照时可设 `KOPMS_FORCE_MANUAL_YUV=1` 强制 P010 走手动路径。矩阵从不
+  按高度猜测。Wayland linux-dmabuf bridge 当前公布 RGBA 格式；
   它尚未定义色彩管理 tail，YUV 原生帧应走 BUS。完整约束见 `docs/kopms-design.md`。
 - `--probe-drm` 会枚举 connector/encoder/CRTC/primary plane，并报告 atomic/universal-plane
   能力；它不会取得 DRM master、执行 modeset 或提交 page-flip。`--enable-input` 只绑定
@@ -75,8 +80,14 @@ constant-luminance、bottom/bottom-left 色度位置会拒收原生帧。transfe
 DRM 直出解析 connector EDID 的 CTA-861 HDR 能力，并在 EDID 声明 PQ、
 `HDR_OUTPUT_METADATA` property 与 primary-plane AB30 均满足时启用 10-bit
 A2B10G10R10 HDR10/PQ 合成目标和 page-flip metadata blob（缺省 Rec.2020/D65 +
-`display.peak_nits`，有 mastering/CLL side data 时优先使用）。条件不足回退 SDR；
+`display.peak_nits`）。KMS 属性遵循内核 UAPI 细节：metadata blob 为完整 32 字节
+`hdr_output_metadata`（R,G,B 原色序），`Colorspace` 按枚举名解析实际枚举值
+（非下标），每次 flip 同步两者（SDR 帧清为 `Default` + blob ID `0`），跨层按
+字段块合并 HDR 元数据（`MaxCLL=0` 与缺白点部分 MDCV 被忽略，SDR overlay 不覆盖
+视频元数据）。首个 HDR flip 先做 `TEST_ONLY`（必要时带 `ALLOW_MODESET`），非
+pending 扫描提交失败时原地降级 SDR 目标继续呈现，避免黑屏。条件不足回退 SDR；
 当前直出仅实现 HDR10/PQ 编码，HLG 配置在 sink 支持 PQ 时按 HDR10 输出，否则回退。
+真机物理 HDR page-flip 仍需具备 HDR 显示器且可取得 DRM master 的会话验证。
 
 ## DMA-BUF 能力协商与回退
 

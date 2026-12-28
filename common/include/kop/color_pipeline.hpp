@@ -37,6 +37,27 @@ struct ColorPushConstants {
 };
 static_assert(sizeof(ColorPushConstants) == 32, "push constant 布局漂移");
 
+// quad_yuv_manual.frag 的 push constant 布局（不使用 VkSamplerYcbcrConversion
+// 的手动双平面回退路径：PLANE_0 亮度单平面视图 + PLANE_1 色度单平面视图各自
+// 采样，色度相位偏移、range 扩展与 YCbCr→R'G'B' 矩阵全部在着色器内按 KDF/
+// Vulkan 公式完成）。
+// 前 8 个字段与 ColorPushConstants 前 32 字节逐字节一致；末尾两个字段为
+// 调用端预计算的色度 UV 偏移（MIDPOINT 为 0，COSITED_EVEN 为 0.5 / 帧宽或帧高，
+// 注意是源帧宽高而非窗口/letterbox 宽高）。
+struct YuvManualPushConstants {
+    int32_t bits10 = 0;
+    int32_t matrix = 0;    // KOPAW_COLOR_MATRIX_BT601/BT709/BT2020_NCL
+    int32_t range = 0;     // KOPAW_COLOR_RANGE_LIMITED/FULL
+    int32_t transfer = 0;
+    float peak_in = 0.0f;
+    int32_t out_mode = 0;
+    int32_t primaries = 0;
+    float sdr_ref = 0.0f;
+    float chroma_dx = 0.0f;
+    float chroma_dy = 0.0f;
+};
+static_assert(sizeof(YuvManualPushConstants) == 40, "push constant 布局漂移");
+
 // 内容声明峰值（cd/m²），用作 PQ/HLG 色调映射的锚点：
 //   MaxCLL（内容峰值亮度）优先 → mastering display 的最大亮度次之
 //   → 都没有时取 HDR 常规参考峰值 1000 cd/m²。

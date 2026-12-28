@@ -43,8 +43,10 @@
 - [x] 硬解零拷贝：hw frames → DMA-BUF 导出 → Vulkan/KOPMS 导入。VAAPI 表面经
   `vaExportSurfaceHandle(DRM_PRIME_2)` 导出单对象双平面 NV12/P010
   （COMPOSED_LAYERS），帧携带 `drm_fourcc`/planes/引用计数，release 归还解码表面池；
-  KOPAW Vulkan 后端按实际 format/modifier 建外部图像，用
-  `VkSamplerYcbcrConversion` 完成有限范围 BT.601/709 并复用 `quad.frag`；
+  KOPAW Vulkan 后端按实际 format/modifier 建外部图像，优先用
+  `VkSamplerYcbcrConversion`（BT.601/709/2020 模型）配合 `quad.frag`，在驱动不
+  暴露 P010 转换特性位（如 Mesa Intel ANV 的 `0x1d001`）时自动回退 P010 手动
+  双平面单平面视图采样（`path=manual-2plane` + `quad_yuv_manual.frag`）；
   `KopmsSinkNode` 可将原生 DMA-BUF 直接提交 BUS。 `--zero-copy on|off|auto`
   的 VAAPI 导出失败会回退系统内存路径；本地渲染端导入失败后下一帧回退 CPU。
   CUDA（CUVID）原生导出依赖 EGL 互操作，留待后续
@@ -131,14 +133,32 @@
       KMS backend 已补齐 connector EDID/CTA-861 HDR Static Metadata 解析、混合显卡
       自动选择带 connected 输出的 DRM card，以及直出 HDR10 能力协商（EDID PQ、
       `HDR_OUTPUT_METADATA` property、primary plane AB30、Vulkan 10-bit 目标）。
-      直出合成目标支持 A2B10G10R10/PQ 并按帧构造 KMS metadata blob（无 side data
-      时使用 Rec.2020/D65/display.peak_nits 默认值）；任一条件不满足回退 SDR。
-      `kopms-hdr-metadata` 与扩展后的 `kopms-vk-nv12-scene` 覆盖 EDID/回退/元数据
-      和 10-bit 直出目标，真实 HDR 显示器上的 page-flip 验证仍待具备条件的设备
-- [x] Mesa/混合显卡同卡零拷贝：VAAPI render node 的 DRM PCI ID 传入播放器 Vulkan
-  后端优先选择同卡 GPU；KOPMS 自动选中第一个具备 connected 输出链路的 KMS card
-  并选择同 PCI ID 的 Vulkan 设备。Intel Iris Xe Mesa iHD + Mesa Vulkan 实测
-  VAAPI H.264 零拷贝播放及 `--kopms-bus` 181 帧提交 0 丢弃/拒绝
+      直出合成目标支持 A2B10G10R10/PQ，KMS blob 修正为与内核 `hdr_output_metadata`
+      完全同构的 32 字节布局（`R,G,B` 原色序、`eotf=2`、SDR 提交 blob ID `0` 清除
+      残留 HDR），`Colorspace` 按枚举名解析 `enums[i].value`（兼容 i915 下标≠值），
+      每次 flip 同步 `Colorspace` 与 `HDR_OUTPUT_METADATA`；首次 HDR flip 先
+      `TEST_ONLY`（回退带 `ALLOW_MODESET`），非 pending 呈现失败时原地降级 SDR
+      目标继续显示；元数据按字段块跨项合并（SDR overlay 不覆盖视频元数据，
+      `MaxCLL=0` 与缺白点的部分 MDCV 不污染有效值）。`AddFB2` 导入区分
+      `LINEAR=0` 与 `INVALID=0x00ffffffffffffff`（后者绝不传给
+      `AddFB2WithModifiers`，未指定 modifier 时回退 legacy `AddFB2`）。
+      `kopms-hdr-metadata`、`kopms-drm-kms-test`、`kopms-drm-buffer-test` 与
+      扩展后的 `kopms-vk-nv12-scene` 覆盖 EDID/回退/blob 字节布局/Colorspace 解析/
+      10-bit 直出像素回读/原地降级，真实 HDR 显示器上的 page-flip 验证仍待具备
+      条件的设备（本机内屏 EDID 仅 SDR 且 DRM master 被 KWin 持有）
+- [x] Mesa/混合显卡同卡零拷贝与 P010 手动双平面回退：VAAPI render node 的 DRM
+  PCI ID 传入播放器 Vulkan 后端优先选择同卡 GPU；KOPMS 自动选中第一个具备
+  connected 输出链路的 KMS card 并选择同 PCI ID 的 Vulkan 设备。Intel Iris Xe
+  Mesa iHD + Mesa Vulkan 实测 VAAPI H.264 零拷贝播放及 `--kopms-bus` 181 帧提交
+  0 丢弃/拒绝；针对 ANV P010 `drmFormatModifierTilingFeatures=0x1d001` 不支持
+  `VkSamplerYcbcrConversion` 视图的问题，KOPAW 与 KOPMS 均实现 `MUTABLE_FORMAT` +
+  `VkImageFormatListCreateInfo` + PLANE_0 `R10X6_UNORM_PACK16` / PLANE_1
+  `R10X6G10X6_UNORM_2PACK16` 单平面视图的手动采样路径（KDF 逆矩阵 + 色度站点相位
+  UV 偏移在 `quad_yuv_manual.frag` 内完成），并修复所有 Vulkan 设备创建时未启用
+  `samplerYcbcrConversion` feature、`COLOR_BIT` 多平面 barrier 与 `quad.vert`
+  `uv = pos` 上下颠倒问题。Intel ANV 实测 HEVC 10-bit P010 HDR10 VAAPI 零拷贝播放
+  121 帧 0 丢弃（`path=manual-2plane`），`kopms-vk-nv12-scene-test` 在 ANV 手动路径
+  与 NVIDIA 转换路径的像素误差均 < 2/255（HDR10 < 3/1023）
 - [x] 硬解零拷贝跨后端：CUDA（NVDEC）原生导出已实现——同卡 Vulkan 分配
   `OPAQUE_FD|DMA_BUF` 双句柄的 LINEAR NV12/P010 显存，CUDA 导入后设备内
   拷贝（不经系统内存），消费方经 DMA-BUF 导入。要求消费方与解码同一块
@@ -154,8 +174,10 @@
   外部帧并通知 VideoDecoderNode 关闭原生输出，后续帧走系统内存
 - [x] 色彩管线：range/matrix/transfer/primaries/HDR 元数据已纳入帧与 BUS 契约，
   渲染侧按声明的传递函数走 EOTF → HDR 色调映射 → sRGB OETF；PQ/HLG 以内容
-  声明峰值（MaxCLL/mastering）为锚映射到 SDR 目标（kopms-vk-nv12-scene 四探针
-  覆盖 BT.709 与 PQ 两条路径）
+  声明峰值（MaxCLL/mastering）为锚映射到 SDR 目标。KOPMS `nv12.frag` 修正为
+  精确 KDF `2(1-Kr)/2(1-Kb)` 系数、`2*cs` 色度分母与 `2^(n-1)/(2^n-1)` 全范围
+  中点；`kopms-vk-nv12-scene` 除 BT.709/PQ 探针外，新增垂直非对称方向探针与
+  非中性色度 P010 多色度站点/范围的逐像素 CPU 参考校验
 - [x] HDR10 交换链与显示能力协商：KOPAW 与 KOPMS window Vulkan 路径在表面提供
       A2B10G10R10+ST.2084 且 swapchain colorspace 扩展可用时启用 HDR10，设备支持时
       动态提交 mastering/MaxCLL/MaxFALL metadata；不支持或创建失败时安全回退 SDR。
@@ -163,6 +185,7 @@
       从色度坐标推导验证）再 ST.2084 PQ 编码，应用侧不做色调映射
 - [ ] KOPMS DRM 直出的合成结果 page-flip 真机验证（vkms / logind 环境）；
   已完成 DRM fd 接入 Wayland event loop、pending framebuffer 生命周期隔离、
-  默认 KMS card 扫描、10-bit HDR 合成目标与 `HDR_OUTPUT_METADATA`/Colorspace
-  page-flip 属性提交；仍需在真实 KMS 环境验证 format/modifier/stride、page-flip
-  event 以及 HDR monitor 的实际呈现。
+  默认 KMS card 扫描、10-bit HDR 合成目标、32 字节 `HDR_OUTPUT_METADATA` blob 与
+  Colorspace 每次 flip 同步、首次 HDR `TEST_ONLY` 与原地 SDR 降级；仍需在具备
+  HDR 显示器且可取得 DRM master 的真实 KMS 环境验证 format/modifier/stride、
+  page-flip event、HDR InfoFrame 实际呈现以及 HDR↔SDR 切换时显示器状态。

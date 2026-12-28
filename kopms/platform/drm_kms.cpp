@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #ifdef KOPMS_HAVE_LIBDRM
+#include <drm/drm_mode.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #endif
@@ -25,6 +26,31 @@ namespace kopms {
 namespace {
 
 constexpr uint32_t kPreferredModeFlag = 1u << 3;
+
+#ifdef KOPMS_HAVE_LIBDRM
+// 编译期锁定纯 C++ blob 与内核 UAPI 结构体逐字段同址、同大小。
+static_assert(sizeof(HdrOutputMetadataBlob) == sizeof(hdr_output_metadata),
+              "hdr_output_metadata size mismatch");
+static_assert(offsetof(HdrOutputMetadataBlob, metadata_type) ==
+                  offsetof(hdr_output_metadata, metadata_type),
+              "metadata_type offset mismatch");
+static_assert(offsetof(HdrOutputMetadataBlob, eotf) ==
+                  offsetof(hdr_output_metadata, hdmi_metadata_type1) +
+                      offsetof(hdr_metadata_infoframe, eotf),
+              "eotf offset mismatch");
+static_assert(offsetof(HdrOutputMetadataBlob, display_primaries) ==
+                  offsetof(hdr_output_metadata, hdmi_metadata_type1) +
+                      offsetof(hdr_metadata_infoframe, display_primaries),
+              "display_primaries offset mismatch");
+static_assert(offsetof(HdrOutputMetadataBlob, white_point) ==
+                  offsetof(hdr_output_metadata, hdmi_metadata_type1) +
+                      offsetof(hdr_metadata_infoframe, white_point),
+              "white_point offset mismatch");
+static_assert(offsetof(HdrOutputMetadataBlob, max_fall) ==
+                  offsetof(hdr_output_metadata, hdmi_metadata_type1) +
+                      offsetof(hdr_metadata_infoframe, max_fall),
+              "max_fall offset mismatch");
+#endif
 
 bool connector_is_connected(uint32_t connection) {
 #ifdef KOPMS_HAVE_LIBDRM
@@ -155,6 +181,34 @@ uint32_t property_id(int fd, uint32_t object_id, uint32_t object_type,
     return result;
 }
 
+uint64_t property_enum_value(int fd, uint32_t object_id, uint32_t object_type,
+                             const char* prop_name, const char* enum_name,
+                             uint64_t fallback) {
+    drmModeObjectPropertiesPtr properties =
+        drmModeObjectGetProperties(fd, object_id, object_type);
+    if (!properties) return fallback;
+
+    uint64_t result = fallback;
+    for (uint32_t i = 0; i < properties->count_props; ++i) {
+        drmModePropertyPtr property = drmModeGetProperty(fd, properties->props[i]);
+        if (!property) continue;
+        if (std::strcmp(property->name, prop_name) == 0) {
+            std::vector<std::pair<std::string, uint64_t>> values;
+            values.reserve(static_cast<size_t>(property->count_enums));
+            for (int e = 0; e < property->count_enums; ++e) {
+                values.emplace_back(property->enums[e].name,
+                                    property->enums[e].value);
+            }
+            result = colorspace_enum_value_from_list(values, enum_name, fallback);
+            drmModeFreeProperty(property);
+            break;
+        }
+        drmModeFreeProperty(property);
+    }
+    drmModeFreeObjectProperties(properties);
+    return result;
+}
+
 void read_connector_edid(int fd, uint32_t connector_id, DrmKmsConnector* connector) {
     if (!connector) return;
     drmModeObjectPropertiesPtr properties =
@@ -195,6 +249,16 @@ DrmKmsPropertySet read_atomic_properties(int fd, const DrmKmsSnapshot& snapshot)
     properties.connector_colorspace = property_id(
         fd, snapshot.selection.connector_id, DRM_MODE_OBJECT_CONNECTOR,
         "Colorspace");
+    if (properties.connector_colorspace != 0) {
+        properties.connector_colorspace_default = static_cast<uint32_t>(
+            property_enum_value(fd, snapshot.selection.connector_id,
+                                DRM_MODE_OBJECT_CONNECTOR, "Colorspace",
+                                "Default", 0));
+        properties.connector_colorspace_bt2020_rgb = static_cast<uint32_t>(
+            property_enum_value(fd, snapshot.selection.connector_id,
+                                DRM_MODE_OBJECT_CONNECTOR, "Colorspace",
+                                "BT2020_RGB", 9));
+    }
     properties.crtc_active =
         property_id(fd, snapshot.selection.crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
     properties.crtc_mode_id =
@@ -400,6 +464,57 @@ bool add_atomic_property(drmModeAtomicReqPtr request, uint32_t object_id,
     return true;
 }
 
+// 同时提交 connector 的 Colorspace 与 HDR_OUTPUT_METADATA。
+// HDR 模式使用 BT2020_RGB + 32 字节 ST2084 metadata blob；SDR 模式恢复
+// Default 并把 HDR_OUTPUT_METADATA 设为 blob ID 0（内核将其清为 NULL），
+// 避免 HDR→SDR 切换或接管前一 DRM master（如 KWin HDR 桌面）后残留 HDR 信号。
+// 创建出的新 blob ID 通过 created_blob 返回，由调用方在 commit 后销毁。
+bool add_connector_hdr_properties(int fd, drmModeAtomicReqPtr request,
+                                  uint32_t connector_id,
+                                  const DrmKmsPropertySet& properties,
+                                  const OutputHdrMetadata* hdr,
+                                  uint32_t* created_blob, std::string* error) {
+    if (!created_blob) {
+        if (error) *error = "HDR blob 输出参数为空";
+        return false;
+    }
+    *created_blob = 0;
+    if (hdr && properties.connector_hdr_output_metadata == 0) {
+        if (error) *error = "DRM connector 未暴露 HDR_OUTPUT_METADATA";
+        return false;
+    }
+    if (properties.connector_colorspace != 0) {
+        const uint32_t value = hdr ? properties.connector_colorspace_bt2020_rgb
+                                   : properties.connector_colorspace_default;
+        if (!add_atomic_property(request, connector_id,
+                                 properties.connector_colorspace, value,
+                                 error)) {
+            return false;
+        }
+    }
+    if (properties.connector_hdr_output_metadata == 0) return true;
+
+    uint32_t blob_id = 0;
+    if (hdr) {
+        const HdrOutputMetadataBlob blob = build_hdr_output_metadata_blob(*hdr);
+        if (drmModeCreatePropertyBlob(fd, &blob, sizeof(blob), &blob_id) < 0) {
+            set_error(error, "创建 HDR metadata blob 失败: ");
+            return false;
+        }
+        *created_blob = blob_id;
+    }
+    if (!add_atomic_property(request, connector_id,
+                             properties.connector_hdr_output_metadata, blob_id,
+                             error)) {
+        if (blob_id) {
+            drmModeDestroyPropertyBlob(fd, blob_id);
+            *created_blob = 0;
+        }
+        return false;
+    }
+    return true;
+}
+
 bool commit_modeset(int fd, const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
                     uint32_t framebuffer_width, uint32_t framebuffer_height,
                     uint32_t flags, std::string* error) {
@@ -453,12 +568,17 @@ bool commit_modeset(int fd, const DrmKmsSnapshot& snapshot, uint32_t framebuffer
                  add_atomic_property(request, selection.primary_plane_id,
                                      properties.plane_src_h,
                                      static_cast<uint64_t>(framebuffer_height) << 16, error);
-    if (valid && properties.connector_colorspace != 0) {
-        valid = add_atomic_property(request, selection.connector_id,
-                                    properties.connector_colorspace, 0, error);
+    // bootstrap modeset 使用 8-bit SDR dumb buffer：显式清 Colorspace 与
+    // 可能由前一 master 遗留的 HDR_OUTPUT_METADATA。
+    uint32_t hdr_blob = 0;
+    if (valid) {
+        valid = add_connector_hdr_properties(
+            fd, request, selection.connector_id, properties, nullptr,
+            &hdr_blob, error);
     }
     int result = valid ? drmModeAtomicCommit(fd, request, flags, nullptr) : -1;
     drmModeAtomicFree(request);
+    if (hdr_blob) drmModeDestroyPropertyBlob(fd, hdr_blob);
     drmModeDestroyPropertyBlob(fd, mode_blob);
     if (!valid) return false;
     if (result < 0) {
@@ -716,6 +836,8 @@ bool DrmKmsSession::open_fd(int fd, const std::string& device, std::string* erro
     }
     device_ = device;
     fd_ = fd;
+    hdr_commit_validated_ = false;
+    hdr_allow_modeset_ = false;
     atomic_enabled_ = drmSetClientCap(fd_, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
     return true;
 #endif
@@ -869,50 +991,19 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
     return false;
 #else
     uint32_t hdr_blob = 0;
-    if (hdr) {
-        hdr_output_metadata metadata{};
-        metadata.metadata_type = 0;  // HDMI_STATIC_METADATA_TYPE1
-        metadata.hdmi_metadata_type1.metadata_type = 0;
-        metadata.hdmi_metadata_type1.eotf = 2;  // HDMI_EOTF_SMPTE_ST2084
-        for (size_t i = 0; i < 3; ++i) {
-            metadata.hdmi_metadata_type1.display_primaries[i].x =
-                hdr->display_primaries_x[i];
-            metadata.hdmi_metadata_type1.display_primaries[i].y =
-                hdr->display_primaries_y[i];
-        }
-        metadata.hdmi_metadata_type1.white_point.x = hdr->white_point_x;
-        metadata.hdmi_metadata_type1.white_point.y = hdr->white_point_y;
-        metadata.hdmi_metadata_type1.max_display_mastering_luminance =
-            hdr->max_display_mastering_luminance;
-        metadata.hdmi_metadata_type1.min_display_mastering_luminance =
-            hdr->min_display_mastering_luminance;
-        metadata.hdmi_metadata_type1.max_cll = hdr->max_cll;
-        metadata.hdmi_metadata_type1.max_fall = hdr->max_fall;
-        if (drmModeCreatePropertyBlob(fd_, &metadata, sizeof(metadata), &hdr_blob) < 0) {
-            set_error(error, "创建 HDR metadata blob 失败: ");
-            return false;
-        }
-    }
     drmModeAtomicReqPtr request = drmModeAtomicAlloc();
     if (!request) {
-        if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
         if (error) *error = "分配 page-flip atomic request 失败";
         return false;
     }
     bool valid = add_atomic_property(request, snapshot.selection.primary_plane_id,
                                      snapshot.properties.plane_fb_id, framebuffer_id, error);
-    // "Colorspace" enum value 9 is DRM_MODE_COLORIMETRY_BT2020_RGB; 0 is
-    // default SDR. Keep it in sync with metadata so SDR fallback is not stuck
-    // on the BT.2020 colorspace after an HDR frame.
-    if (valid && snapshot.properties.connector_colorspace != 0) {
-        valid = add_atomic_property(request, snapshot.selection.connector_id,
-                                    snapshot.properties.connector_colorspace,
-                                    hdr ? 9 : 0, error);
-    }
-    if (valid && hdr) {
-        valid = add_atomic_property(request, snapshot.selection.connector_id,
-                                    snapshot.properties.connector_hdr_output_metadata,
-                                    hdr_blob, error);
+    if (valid) {
+        // 每次 flip 都同步 Colorspace 与 HDR_OUTPUT_METADATA：SDR 帧也会把
+        // HDR metadata 清回 0，防止 HDR→SDR 过渡后显示器仍处于 HDR 模式。
+        valid = add_connector_hdr_properties(
+            fd_, request, snapshot.selection.connector_id, snapshot.properties,
+            hdr, &hdr_blob, error);
     }
     if (!valid) {
         drmModeAtomicFree(request);
@@ -920,10 +1011,38 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
         return false;
     }
 
+    // 首个 HDR10 flip 先用 TEST_ONLY 验证 AB30 FB + Colorspace +
+    // HDR_OUTPUT_METADATA 组合。部分驱动切 BT.2020 Colorspace 要求同时带
+    // ALLOW_MODESET，先测纯 flip 再回退测试 ALLOW_MODESET。两者都被拒时
+    // 当前正在扫描的画面完全不受影响，调用方可立即原地降级 SDR。
+    uint32_t commit_flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+    if (hdr) {
+        if (!hdr_commit_validated_) {
+            const int plain_test = drmModeAtomicCommit(
+                fd_, request, DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
+            if (plain_test >= 0) {
+                hdr_allow_modeset_ = false;
+            } else {
+                const int modeset_test = drmModeAtomicCommit(
+                    fd_, request,
+                    DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
+                    nullptr);
+                if (modeset_test < 0) {
+                    drmModeAtomicFree(request);
+                    if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
+                    set_error(error, "HDR10 atomic TEST_ONLY 被拒绝: ");
+                    return false;
+                }
+                hdr_allow_modeset_ = true;
+            }
+            hdr_commit_validated_ = true;
+        }
+        if (hdr_allow_modeset_) commit_flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+    }
+
     page_flip_handler_ = std::move(completed);
     page_flip_pending_ = true;
-    const int result = drmModeAtomicCommit(
-        fd_, request, DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, this);
+    const int result = drmModeAtomicCommit(fd_, request, commit_flags, this);
     drmModeAtomicFree(request);
     if (hdr_blob) drmModeDestroyPropertyBlob(fd_, hdr_blob);
     if (result < 0) {
@@ -1024,6 +1143,8 @@ void DrmKmsSession::close() {
     master_ = false;
     atomic_enabled_ = false;
     page_flip_pending_ = false;
+    hdr_commit_validated_ = false;
+    hdr_allow_modeset_ = false;
     page_flip_handler_ = {};
     device_.clear();
 }

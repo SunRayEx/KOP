@@ -243,14 +243,20 @@ KOPAW/KOPMS 为可执行程序与动态节点组合，第三方插件通过稳�
   头文件时经同卡 Vulkan 分配 + 设备内拷贝导出同类帧，消费方须与解码在同一块
   NVIDIA GPU。KOPAW 播放器按 VAAPI render node 的 PCI ID 自动选择同卡 Vulkan
   设备，混合显卡/Mesa Intel 环境无需手工指定；KOPMS 自动扫描带 connected 输出的
-  KMS card，并优先选择同 PCI ID 的 Vulkan GPU。KOPAW Vulkan 后端以固定功能
-  `VkSamplerYcbcrConversion` 导入，KOPMS 场景也可经 BUS 直通该类帧。导出失败会
-  回退系统内存；本地 Vulkan 导入失败时当前帧丢弃并通知解码器，后续帧自动重新走
-  CPU 路径；
+  KMS card，并优先选择同 PCI ID 的 Vulkan GPU。KOPAW Vulkan 后端优先以固定功能
+  `VkSamplerYcbcrConversion` 导入；当驱动不为 P010 modifier 提供 YCbCr 转换特性位
+  （如 Mesa Intel ANV 的 `0x1d001`）时，KOPAW 与 KOPMS 场景均自动回退到
+  PLANE_0/PLANE_1 单平面视图（`R10X6`/`R10X6G10X6`）+ 着色器 YCbCr 重建的手动
+  双平面零拷贝路径。导出失败会回退系统内存；本地 Vulkan 导入失败时当前帧丢弃并
+  通知解码器，后续帧自动重新走 CPU 路径；
 - 帧与 BUS 契约携带完整色彩元数据（range/matrix/transfer/primaries/HDR），
   渲染侧按声明的传递函数走 EOTF → 色调映射 → sRGB，不从分辨率推断；
   KOPAW 与 KOPMS 窗口路径支持 HDR10 swapchain、动态 HDR metadata 和 SDR/WCG 回退；
   KOPMS DRM 直出解析 connector EDID 的 CTA-861 HDR Static Metadata，满足 EDID PQ、
-  KMS `HDR_OUTPUT_METADATA` 与 primary-plane AB30 条件时使用 10-bit HDR10 合成目标
-  并提交 KMS metadata blob，否则安全回退 SDR。跨厂商零拷贝（解码与消费方不在同一块
-  GPU）、dmabuf v4 feedback 和真机 KMS 直出/monitor HDR 验证仍属后续。
+  KMS `HDR_OUTPUT_METADATA` 与 primary-plane AB30 条件时使用 10-bit HDR10 合成目标，
+  按内核 32 字节 `hdr_output_metadata` 布局提交 R,G,B 顺序的 PQ 元数据并按名称
+  设置 `Colorspace=BT2020_RGB`（SDR/回退时恢复 `Default` 并以 blob ID 0 清除 HDR
+  blob）；首次 HDR flip 先 `TEST_ONLY`，扫描被拒时原地降级 SDR 目标避免黑屏，
+  条件不满足时安全回退 SDR。跨厂商零拷贝（解码与消费方不在同一块
+  GPU）、dmabuf v4 feedback 和真机 KMS 直出/HDR monitor 物理呈现验证仍属后续
+  （本机内屏 EDID 仅支持 SDR，且当前会话 DRM master 由桌面 compositor 持有）。

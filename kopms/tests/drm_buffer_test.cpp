@@ -73,6 +73,22 @@ bool run_validation_tests() {
         return false;
     }
 
+    // DRM_FORMAT_MOD_INVALID 是“未指定/驱动内部布局”哨兵：不能当作非线性
+    // modifier 因缺少 ADD_FB2 modifiers 支持而拒绝，也不能传给内核。
+    bad = valid;
+    bad.planes[0].modifier = kopms::kDrmFormatModInvalid;
+    if (!expect(kopms::validate_dmabuf_import(bad, 10, snapshot, &error) &&
+                    kopms::validate_dmabuf_import(bad, 10, make_snapshot(true),
+                                                  &error),
+                "kDrmFormatModInvalid sentinel rejected as explicit modifier")) {
+        return false;
+    }
+    if (!expect(kopms::kDrmFormatModInvalid == 0x00ffffffffffffffull &&
+                    kopms::kDrmFormatModLinear == 0,
+                "modifier sentinel constants must match DRM UAPI values")) {
+        return false;
+    }
+
     bad = valid;
     bad.acquire_fence_kind = KOPAW_SYNC_FENCE_TIMELINE;
     if (!expect(!kopms::validate_dmabuf_import(bad, 10, snapshot, &error),
