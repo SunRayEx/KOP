@@ -283,8 +283,16 @@ ANV 的 P010 格式 `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`）的
 显示能力协商见 `vk_hdr.hpp` 与 KOPMS `VulkanScene`：表面存在
 A2B10G10R10+ST.2084 对且 swapchain colorspace 扩展可用时，窗口路径可启用 HDR10；
 设备支持 `VK_EXT_hdr_metadata` 时通过 `vkGetDeviceProcAddr` 动态提交 mastering display、
-MaxCLL 和 MaxFALL。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在能力不足或 swapchain
-创建失败时安全回退 SDR。协商逻辑由 `kopaw-vk-hdr-test` 的纯函数测试覆盖，无需 GPU。
+MaxCLL 和 MaxFALL。静态元数据统一由共享头 `common/include/kop/hdr_metadata.hpp`
+构建：`build_hdr10_metadata` 对缺失字段块回退 Rec.2020/D65、参考峰（KOPAW 固定
+1000 cd/m²，KOPMS 用 `display.peak_nits`）与 0.005 cd/m²，未声明或为 0 的
+MaxCLL/MaxFALL 回退 mastering max；`merge_frame_hdr_metadata` 按 MDCV 原色组、
+MDCV 亮度和 CLL 三个字段块逐帧累积，SDR/OSD 层与占位值不覆盖有效块，再经
+`to_vk_hdr_metadata` 映射为 `VkHdrMetadataEXT`。KOPAW 与 KOPMS 在 HDR10 交换链
+创建/重建（Auto 升级、缩放、OUT_OF_DATE）时都会重新提交元数据，KOPMS 每帧合并
+全部窗口项后至多提交一次。播放器 `--hdr auto`（默认）与 KOPMS HDR 配置在能力不足
+或 swapchain 创建失败时安全回退 SDR。上述默认值、字段块合并与 `VkHdrMetadataEXT`
+映射由 `kopaw-vk-hdr-test` 与 `kopms-hdr-metadata-test` 的纯函数测试覆盖，无需 GPU。
 
 - 设备显式启用 Vulkan 1.3 dynamic rendering 和可选的 sampler YCbCr
   conversion；DMA-BUF、DRM modifier、foreign queue 扩展缺失时仍可渲染 CPU RGBA。

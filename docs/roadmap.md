@@ -182,7 +182,13 @@
       A2B10G10R10+ST.2084 且 swapchain colorspace 扩展可用时启用 HDR10，设备支持时
       动态提交 mastering/MaxCLL/MaxFALL metadata；不支持或创建失败时安全回退 SDR。
       HDR10 输出统一到绝对亮度 cd/m² 后过原色矩阵（BT.709/Display-P3→Rec.2020，
-      从色度坐标推导验证）再 ST.2084 PQ 编码，应用侧不做色调映射
+      从色度坐标推导验证）再 ST.2084 PQ 编码，应用侧不做色调映射。窗口静态元数据
+      由共享头 `kop/hdr_metadata.hpp` 统一生成与按字段块合并：默认 Rec.2020/D65、
+      peak_nits（KOPAW 1000）、mastering min 0.005 cd/m²，缺失的 MaxCLL/MaxFALL
+      回退 mastering max；交换链创建/重建（Auto 升级、缩放、OUT_OF_DATE）后重新
+      提交 `vkSetHdrMetadataEXT`，KOPMS 每帧合并全部窗口项后至多提交一次，覆盖
+      CLL-only、亮度-only MDCV 与无 side data 帧。Intel ANV 实测 HEVC P010 HDR10
+      窗口播放 61 帧 0 丢弃（HDR10 交换链）与 `--hdr on` SDR 内容输出路径
 - [ ] KOPMS DRM 直出的合成结果 page-flip 真机验证（vkms / logind 环境）；
   已完成 DRM fd 接入 Wayland event loop、pending framebuffer 生命周期隔离、
   默认 KMS card 扫描、10-bit HDR 合成目标、32 字节 `HDR_OUTPUT_METADATA` blob 与

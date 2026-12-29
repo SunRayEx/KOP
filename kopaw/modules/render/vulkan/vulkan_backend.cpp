@@ -10,7 +10,9 @@
 
 #include "../../frame.hpp"
 #include "kop/color_pipeline.hpp"
+#include "kop/hdr_metadata.hpp"
 #include "kop/log.h"
+#include "kop/vk_hdr_metadata.hpp"
 #include "kop/vk_yuv_manual.hpp"
 
 // 由 CMake 嵌入步骤生成（shaders/*.vert|frag → SPIR-V 字节数组）
@@ -77,6 +79,8 @@ VulkanBackend::~VulkanBackend() { shutdown(); }
 
 bool VulkanBackend::init(GLFWwindow* window, std::string* error) {
     win_ = window;
+    hdr_content_color_ = {};
+    has_hdr_content_color_ = false;
     if (create_instance(error) || create_surface(window, error) ||
         pick_physical_device(error) || create_device(error) ||
         create_swapchain_objects(error) || create_pipeline(error) ||
@@ -355,34 +359,25 @@ bool VulkanBackend::create_device(std::string* error) {
     return false;
 }
 
-void VulkanBackend::update_hdr_metadata(const KopawColorMetadata* color) {
-    if (!dev_ || !sc_ || !hdr_output_ || !ext_hdr_metadata_ ||
-        !set_hdr_metadata_ || !color ||
-        !(color->hdr.flags & KOPAW_HDR_FLAG_MASTERING_DISPLAY)) {
+void VulkanBackend::apply_hdr_metadata() {
+    if (!dev_ || sc_ == VK_NULL_HANDLE || !hdr_output_ ||
+        !ext_hdr_metadata_ || !set_hdr_metadata_) {
         return;
     }
-    VkHdrMetadataEXT metadata{};
-    metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-    metadata.displayPrimaryRed = {
-        color->hdr.display_primaries[0] / 100000.0f,
-        color->hdr.display_primaries[1] / 100000.0f};
-    metadata.displayPrimaryGreen = {
-        color->hdr.display_primaries[2] / 100000.0f,
-        color->hdr.display_primaries[3] / 100000.0f};
-    metadata.displayPrimaryBlue = {
-        color->hdr.display_primaries[4] / 100000.0f,
-        color->hdr.display_primaries[5] / 100000.0f};
-    metadata.whitePoint = {color->hdr.white_point[0] / 100000.0f,
-                           color->hdr.white_point[1] / 100000.0f};
-    metadata.maxLuminance = color->hdr.max_luminance / 1000.0f;
-    metadata.minLuminance = color->hdr.min_luminance / 1000.0f;
-    metadata.maxContentLightLevel = static_cast<float>(color->hdr.max_cll);
-    metadata.maxFrameAverageLightLevel = static_cast<float>(color->hdr.max_fall);
-    if (metadata.maxLuminance <= 0.0f) metadata.maxLuminance = 1000.0f;
-    if (metadata.minLuminance < 0.0f) metadata.minLuminance = 0.0f;
+    const kop::Hdr10Metadata meta = kop::build_hdr10_metadata(
+        has_hdr_content_color_ ? &hdr_content_color_ : nullptr,
+        kop::kDefaultHdrPeakNits);
+    const VkHdrMetadataEXT metadata = kop::to_vk_hdr_metadata(meta);
     set_hdr_metadata_(dev_, 1, &sc_, &metadata);
-    hdr_metadata_ = metadata;
-    hdr_metadata_valid_ = true;
+}
+
+void VulkanBackend::update_hdr_metadata(const KopawColorMetadata* color) {
+    if (!color) return;
+    if (!kop::merge_frame_hdr_metadata(*color, &hdr_content_color_)) return;
+    has_hdr_content_color_ = true;
+    // 累积所有字段块后再构建完整 HDR10 元数据，缺失块使用默认值；实际提交
+    // 在当前交换链上，交换链重建后由 create_swapchain_objects 重新应用。
+    apply_hdr_metadata();
 }
 
 uint32_t VulkanBackend::find_memory_type(uint32_t type_bits,
@@ -550,6 +545,9 @@ bool VulkanBackend::create_swapchain_objects(std::string* error) {
                    "vkCreateImageView", error))
             return true;
     }
+    // 交换链每次（重）建后都要重新提交元数据：HDR 交换链先给默认
+    // Rec.2020/D65 + 参考峰值，已有累积内容（缩放/重建）则沿用累积值。
+    apply_hdr_metadata();
     return false;
 }
 
@@ -1316,10 +1314,6 @@ bool VulkanBackend::draw(const KopawFrame* frame) {
             }
         }
     }
-    if (hdr_output_ && has_color_meta && content_hdr_) {
-        update_hdr_metadata(&frame->color);
-    }
-
     // 窗口缩放：帧缓冲尺寸与交换链不一致时重建（含最小化恢复）
     {
         int fb_w = 0, fb_h = 0;
@@ -1334,6 +1328,10 @@ bool VulkanBackend::draw(const KopawFrame* frame) {
                 return false;
             }
         }
+    }
+    // 交换链重建（Auto 升级/缩放）已完成，再把本帧元数据合并到当前交换链。
+    if (hdr_output_ && has_color_meta) {
+        update_hdr_metadata(&frame->color);
     }
     const bool native_yuv = frame->memory_type == KOPAW_MEMORY_DMABUF;
     YuvPipeline* yuv = nullptr;
@@ -1700,8 +1698,8 @@ void VulkanBackend::shutdown() {
     ycbcr_enabled_ = false;
     ext_dmabuf_ = ext_drm_modifier_ = ext_foreign_queue_ = false;
     ext_hdr_metadata_ = false;
-    hdr_metadata_ = {};
-    hdr_metadata_valid_ = false;
+    hdr_content_color_ = {};
+    has_hdr_content_color_ = false;
     frame_idx_ = cur_tex_ = 0;
     device_lost_ = false;
     inited_ = false;

@@ -145,12 +145,19 @@ page-flip 同步提交 `Colorspace` 与 `HDR_OUTPUT_METADATA`（SDR 帧也会清
   `property->enums[i]` 按 `name` 取 `enums[i].value`
   （`colorspace_enum_value_from_list` / `property_enum_value`），找不到时回退
   `Default=0` / `BT2020_RGB=9`。
-- **元数据跨项/跨字段合并**：`merge_frame_hdr_metadata` 按 MDCV 原色组（要求白点
-  非零）、MDCV 亮度（要求 `max_luminance > 0`）和 CLL（要求 `max_cll > 0`）三个
-  独立块合并到场景累计的 `hdr_content_color`。不携带 HDR side data 的 SDR 层
-  （如 OSD 窗口）不会覆盖视频的 mastering 元数据，只带 CLL 或只带亮度的部分
-  MDCV 也不会把另一组清零。窗口路径 `vkSetHdrMetadataEXT` 同样基于合并后的
-  累计值，无 CLL 时以 mastering max 填充。
+- **元数据跨项/跨字段合并**：`kop::merge_frame_hdr_metadata`（共享头
+  `common/include/kop/hdr_metadata.hpp`，`kopms::merge_frame_hdr_metadata` 为
+  包装）按 MDCV 原色组（要求白点非零）、MDCV 亮度（要求 `max_luminance > 0`）
+  和 CLL（要求 `max_cll > 0`）三个独立块合并到场景累计的 `hdr_content_color`。
+  不携带 HDR side data 的 SDR 层（如 OSD 窗口）不会覆盖视频的 mastering 元数据，
+  只带 CLL 或只带亮度的部分 MDCV 也不会把另一组清零。DRM 直出与窗口
+  `vkSetHdrMetadataEXT` 共用 `kop::build_hdr10_metadata`：缺失块回退
+  Rec.2020/D65、`display.peak_nits`、mastering min 0.005 cd/m²，未声明或为 0 的
+  MaxCLL/MaxFALL 回退 mastering max。窗口路径在交换链创建/重建时即使尚无带 HDR
+  side data 的帧也提交默认元数据；每帧合并完全部窗口项后至多调用一次
+  `vkSetHdrMetadataEXT`（CLL-only、亮度-only MDCV 与无 side data 帧均覆盖），
+  `switch_to_sdr` 清空累计值。`kopms-hdr-metadata-test` 与 `kopaw-vk-hdr-test`
+  覆盖默认值、字段块合并、单位换算与 `VkHdrMetadataEXT` 映射。
 - **安全上线与原地 SDR 降级**：首个 HDR10 flip 先 `DRM_MODE_ATOMIC_TEST_ONLY`
   （失败则再测 `TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET`，若后者通过则后续
   HDR commit 均带 `ALLOW_MODESET`），通过后才真正 `NONBLOCK | PAGE_FLIP_EVENT`

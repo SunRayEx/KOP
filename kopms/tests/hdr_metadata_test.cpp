@@ -116,6 +116,7 @@ bool test_negotiation_and_metadata() {
     if (!expect(def.display_primaries_x[0] == 35400 &&
                     def.display_primaries_y[1] == 39850 &&
                     def.max_display_mastering_luminance == 1000 &&
+                    def.min_display_mastering_luminance == 50 &&
                     def.max_cll == 1000 && def.max_fall == 1000,
                 "default Rec.2020 HDR metadata is wrong")) return false;
 
@@ -184,8 +185,25 @@ bool test_negotiation_and_metadata() {
                     lo.display_primaries_y[1] == 39850 &&
                     lo.white_point_x == 15635 &&
                     lo.max_display_mastering_luminance == 2500 &&
-                    lo.min_display_mastering_luminance == 50,
+                    lo.min_display_mastering_luminance == 50 &&
+                    lo.max_cll == 2500 && lo.max_fall == 2500,
                 "luminance-only MDCV clobbered primaries or bad luminance units")) {
+        return false;
+    }
+
+    // 只有 CLL 的内容：mastering 原色/亮度保持默认，CLL/FALL 使用内容声明。
+    KopawColorMetadata cll_only{};
+    cll_only.hdr.flags = KOPAW_HDR_FLAG_CONTENT_LIGHT;
+    cll_only.hdr.max_cll = 1200;
+    cll_only.hdr.max_fall = 400;
+    const kopms::OutputHdrMetadata co =
+        kopms::build_output_hdr_metadata(&cll_only, display);
+    if (!expect(co.display_primaries_x[0] == 35400 &&
+                    co.display_primaries_y[1] == 39850 &&
+                    co.max_display_mastering_luminance == 1000 &&
+                    co.min_display_mastering_luminance == 50 &&
+                    co.max_cll == 1200 && co.max_fall == 400,
+                "CLL-only content did not preserve default mastering metadata")) {
         return false;
     }
 

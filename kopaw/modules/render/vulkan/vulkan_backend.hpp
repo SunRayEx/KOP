@@ -44,6 +44,7 @@ private:
     bool create_device(std::string* error);
     bool create_swapchain_objects(std::string* error);
     void destroy_swapchain_objects();
+    void apply_hdr_metadata();
     void update_hdr_metadata(const KopawColorMetadata* color);
     bool create_pipeline(std::string* error);
     bool build_pipeline(VkPipelineLayout layout, VkPipeline* pipeline,
@@ -154,8 +155,8 @@ private:
 
     bool device_lost_ = false;
     bool hdr_sdr_warning_logged_ = false;
-    bool hdr_metadata_valid_ = false;
-    VkHdrMetadataEXT hdr_metadata_{};
+    KopawColorMetadata hdr_content_color_{};
+    bool has_hdr_content_color_ = false;
 };
 
 } // namespace kopaw

@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <string>
 
+#include "kop/hdr_metadata.hpp"
+#include "kop/vk_hdr_metadata.hpp"
 #include "render/hdr_mode.hpp"
 #include "render/vulkan/vk_hdr.hpp"
 
@@ -313,6 +315,184 @@ int main() {
                 worstId = std::max(
                     worstId, std::abs(m2020.m[i][j] - (i == j ? 1.0 : 0.0)));
         check(worstId < 1e-9, "BT.2020 identity primaries", worstId, 1e-9);
+    }
+
+    // ---- HDR10 静态元数据：默认值 / 字段块合并 / VkHdrMetadataEXT 映射 ----
+    {
+        const kop::Hdr10Metadata def =
+            kop::build_hdr10_metadata(nullptr, 1200.0);
+        check(std::abs(def.primary_r[0] - 0.708) < 1e-9 &&
+                  std::abs(def.primary_r[1] - 0.292) < 1e-9 &&
+                  std::abs(def.primary_g[0] - 0.170) < 1e-9 &&
+                  std::abs(def.primary_g[1] - 0.797) < 1e-9 &&
+                  std::abs(def.primary_b[0] - 0.131) < 1e-9 &&
+                  std::abs(def.primary_b[1] - 0.046) < 1e-9,
+              "HDR10 default primaries are Rec.2020 in R,G,B order");
+        check(std::abs(def.white_point[0] - 0.3127) < 1e-9 &&
+                  std::abs(def.white_point[1] - 0.3290) < 1e-9,
+              "HDR10 default white point is D65");
+        check(std::abs(def.max_luminance - 1200.0) < 1e-9 &&
+                  std::abs(def.min_luminance - 0.005) < 1e-9 &&
+                  std::abs(def.max_cll - 1200.0) < 1e-9 &&
+                  std::abs(def.max_fall - 1200.0) < 1e-9,
+              "HDR10 default luminance and CLL/FALL fallback");
+        const kop::Hdr10Metadata bad_peak =
+            kop::build_hdr10_metadata(nullptr, -1.0);
+        check(std::abs(bad_peak.max_luminance - 1000.0) < 1e-9,
+              "non-positive peak_nits falls back to 1000 cd/m2");
+
+        // 完整 HDR 帧：故意使用互不对称的 P3 原色，抓 R/G/B 错位或单位错误。
+        KopawColorMetadata full{};
+        full.hdr.flags =
+            KOPAW_HDR_FLAG_MASTERING_DISPLAY | KOPAW_HDR_FLAG_CONTENT_LIGHT;
+        full.hdr.display_primaries[0] = 68000;
+        full.hdr.display_primaries[1] = 32000;
+        full.hdr.display_primaries[2] = 26500;
+        full.hdr.display_primaries[3] = 69000;
+        full.hdr.display_primaries[4] = 15000;
+        full.hdr.display_primaries[5] = 6000;
+        full.hdr.white_point[0] = 31270;
+        full.hdr.white_point[1] = 32900;
+        full.hdr.max_luminance = 2500000;  // 2500 cd/m² (milli-cd/m²)
+        full.hdr.min_luminance = 50;       // 0.05 cd/m² (milli-cd/m²)
+        full.hdr.max_cll = 1800;
+        full.hdr.max_fall = 600;
+        const kop::Hdr10Metadata cm = kop::build_hdr10_metadata(&full, 1000.0);
+        check(std::abs(cm.primary_r[0] - 0.680) < 1e-9 &&
+                  std::abs(cm.primary_r[1] - 0.320) < 1e-9 &&
+                  std::abs(cm.primary_g[0] - 0.265) < 1e-9 &&
+                  std::abs(cm.primary_g[1] - 0.690) < 1e-9 &&
+                  std::abs(cm.primary_b[0] - 0.150) < 1e-9 &&
+                  std::abs(cm.primary_b[1] - 0.060) < 1e-9,
+              "content primaries override defaults with R,G,B order");
+        check(std::abs(cm.white_point[0] - 0.3127) < 1e-9 &&
+                  std::abs(cm.white_point[1] - 0.3290) < 1e-9,
+              "content white point override");
+        check(std::abs(cm.max_luminance - 2500.0) < 1e-9 &&
+                  std::abs(cm.min_luminance - 0.05) < 1e-9 &&
+                  std::abs(cm.max_cll - 1800.0) < 1e-9 &&
+                  std::abs(cm.max_fall - 600.0) < 1e-9,
+              "content mastering/CLL luminance conversion");
+
+        const VkHdrMetadataEXT vk = kop::to_vk_hdr_metadata(cm);
+        check(vk.sType == VK_STRUCTURE_TYPE_HDR_METADATA_EXT && !vk.pNext,
+              "VkHdrMetadataEXT sType/pNext");
+        check(std::abs(vk.displayPrimaryRed.x - 0.680f) < 1e-6f &&
+                  std::abs(vk.displayPrimaryRed.y - 0.320f) < 1e-6f &&
+                  std::abs(vk.displayPrimaryGreen.x - 0.265f) < 1e-6f &&
+                  std::abs(vk.displayPrimaryGreen.y - 0.690f) < 1e-6f &&
+                  std::abs(vk.displayPrimaryBlue.x - 0.150f) < 1e-6f &&
+                  std::abs(vk.displayPrimaryBlue.y - 0.060f) < 1e-6f,
+              "VkHdrMetadataEXT primary color mapping");
+        check(std::abs(vk.whitePoint.x - 0.3127f) < 1e-6f &&
+                  std::abs(vk.whitePoint.y - 0.3290f) < 1e-6f &&
+                  std::abs(vk.maxLuminance - 2500.0f) < 1e-3f &&
+                  std::abs(vk.minLuminance - 0.05f) < 1e-5f &&
+                  std::abs(vk.maxContentLightLevel - 1800.0f) < 1e-3f &&
+                  std::abs(vk.maxFrameAverageLightLevel - 600.0f) < 1e-3f,
+              "VkHdrMetadataEXT white point/luminance/CLL mapping");
+
+        // 只有原色的 MDCV：亮度/CLL 保持默认（不能写 0）。
+        KopawColorMetadata primaries_only{};
+        primaries_only.hdr.flags = KOPAW_HDR_FLAG_MASTERING_DISPLAY;
+        primaries_only.hdr.display_primaries[0] = 12800;
+        primaries_only.hdr.display_primaries[1] = 6400;
+        primaries_only.hdr.display_primaries[2] = 44000;
+        primaries_only.hdr.display_primaries[3] = 52000;
+        primaries_only.hdr.display_primaries[4] = 26000;
+        primaries_only.hdr.display_primaries[5] = 12000;
+        primaries_only.hdr.white_point[0] = 31270;
+        primaries_only.hdr.white_point[1] = 32900;
+        const kop::Hdr10Metadata pm =
+            kop::build_hdr10_metadata(&primaries_only, 900.0);
+        check(std::abs(pm.primary_r[0] - 0.128) < 1e-9 &&
+                  std::abs(pm.max_luminance - 900.0) < 1e-9 &&
+                  std::abs(pm.min_luminance - 0.005) < 1e-9 &&
+                  std::abs(pm.max_cll - 900.0) < 1e-9 &&
+                  std::abs(pm.max_fall - 900.0) < 1e-9,
+              "primaries-only MDCV keeps default luminance/CLL");
+
+        // 只有亮度的 MDCV：原色保持默认 Rec.2020/D65，CLL 回退 mastering max。
+        KopawColorMetadata lum_only{};
+        lum_only.hdr.flags = KOPAW_HDR_FLAG_MASTERING_DISPLAY;
+        lum_only.hdr.max_luminance = 2500000;
+        const kop::Hdr10Metadata lm =
+            kop::build_hdr10_metadata(&lum_only, 1000.0);
+        check(std::abs(lm.primary_r[0] - 0.708) < 1e-9 &&
+                  std::abs(lm.white_point[0] - 0.3127) < 1e-9 &&
+                  std::abs(lm.max_luminance - 2500.0) < 1e-9 &&
+                  std::abs(lm.min_luminance - 0.005) < 1e-9 &&
+                  std::abs(lm.max_cll - 2500.0) < 1e-9 &&
+                  std::abs(lm.max_fall - 2500.0) < 1e-9,
+              "luminance-only MDCV keeps default primaries and falls back CLL");
+
+        // 只有 CLL 的帧：默认原色/亮度，但 CLL/FALL 使用内容声明。
+        KopawColorMetadata cll_only{};
+        cll_only.hdr.flags = KOPAW_HDR_FLAG_CONTENT_LIGHT;
+        cll_only.hdr.max_cll = 1300;
+        cll_only.hdr.max_fall = 450;
+        const kop::Hdr10Metadata clm =
+            kop::build_hdr10_metadata(&cll_only, 1000.0);
+        check(std::abs(clm.primary_r[0] - 0.708) < 1e-9 &&
+                  std::abs(clm.max_luminance - 1000.0) < 1e-9 &&
+                  std::abs(clm.max_cll - 1300.0) < 1e-9 &&
+                  std::abs(clm.max_fall - 450.0) < 1e-9,
+              "CLL-only frame defaults mastering display");
+
+        // 占位 MaxCLL=0 不应把 CLL 写 0，应回退 mastering max。
+        KopawColorMetadata zero_cll_placeholder = lum_only;
+        zero_cll_placeholder.hdr.flags |= KOPAW_HDR_FLAG_CONTENT_LIGHT;
+        zero_cll_placeholder.hdr.max_cll = 0;
+        zero_cll_placeholder.hdr.max_fall = 0;
+        const kop::Hdr10Metadata zm =
+            kop::build_hdr10_metadata(&zero_cll_placeholder, 1000.0);
+        check(std::abs(zm.max_cll - 2500.0) < 1e-9 &&
+                  std::abs(zm.max_fall - 2500.0) < 1e-9,
+              "zero MaxCLL placeholder falls back to mastering max");
+        KopawColorMetadata zero_cll{};
+        zero_cll.hdr.flags = KOPAW_HDR_FLAG_CONTENT_LIGHT;
+        zero_cll.hdr.max_cll = 0;
+        zero_cll.hdr.max_fall = 0;
+
+        // 逐帧字段块合并：SDR 覆盖层忽略；CLL-only 不改 mastering；
+        // 亮度-only MDCV 保留已累积原色。
+        KopawColorMetadata accumulated{};
+        KopawColorMetadata sdr_overlay{};
+        sdr_overlay.hdr.display_primaries[0] = 12345;
+        sdr_overlay.hdr.white_point[0] = 54321;
+        sdr_overlay.hdr.max_luminance = 1234567;
+        sdr_overlay.hdr.max_cll = 77;
+        check(!kop::merge_frame_hdr_metadata(sdr_overlay, &accumulated),
+              "SDR overlay merges no HDR metadata");
+        check(!kop::merge_frame_hdr_metadata(cll_only, nullptr),
+              "null accumulator rejected");
+        check(kop::merge_frame_hdr_metadata(full, &accumulated),
+              "video HDR metadata merged");
+        check(kop::merge_frame_hdr_metadata(cll_only, &accumulated) &&
+                  std::abs(accumulated.hdr.max_cll - 1300.0) < 1e-9 &&
+                  accumulated.hdr.max_luminance == 2500000 &&
+                  accumulated.hdr.display_primaries[0] == 68000,
+              "CLL-only merge preserves mastering block");
+        KopawColorMetadata lum_update{};
+        lum_update.hdr.flags = KOPAW_HDR_FLAG_MASTERING_DISPLAY;
+        lum_update.hdr.max_luminance = 4000000;
+        lum_update.hdr.min_luminance = 2;
+        check(kop::merge_frame_hdr_metadata(lum_update, &accumulated) &&
+                  accumulated.hdr.max_luminance == 4000000 &&
+                  accumulated.hdr.min_luminance == 2 &&
+                  accumulated.hdr.display_primaries[0] == 68000,
+              "luminance-only merge preserves accumulated primaries");
+        check(!kop::merge_frame_hdr_metadata(zero_cll, &accumulated) &&
+                  accumulated.hdr.max_cll == 1300,
+              "zero MaxCLL placeholder does not clobber accumulated CLL");
+        const kop::Hdr10Metadata from_accumulated =
+            kop::build_hdr10_metadata(&accumulated, 1000.0);
+        check(std::abs(from_accumulated.primary_r[0] - 0.680) < 1e-9 &&
+                  std::abs(from_accumulated.max_luminance - 4000.0) < 1e-9 &&
+                  std::abs(from_accumulated.min_luminance - 0.002) < 1e-9 &&
+                  std::abs(from_accumulated.max_cll - 1300.0) < 1e-9 &&
+                  std::abs(from_accumulated.max_fall - 450.0) < 1e-9,
+              "accumulated field blocks build complete HDR10 metadata");
     }
 
     if (g_failures == 0) {

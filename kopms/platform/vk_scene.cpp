@@ -13,7 +13,9 @@
 #include <utility>
 
 #include "kop/color_pipeline.hpp"
+#include "kop/hdr_metadata.hpp"
 #include "kop/log.h"
+#include "kop/vk_hdr_metadata.hpp"
 #include "kop/vk_util.hpp"
 #include "kop/vk_yuv_manual.hpp"
 #include "hdr_metadata.hpp"
@@ -245,8 +247,7 @@ struct VulkanScene::Impl {
     bool surface_hdr_capable = false;
     bool hdr_output = false;
     PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
-    bool hdr_metadata_valid = false;
-    VkHdrMetadataEXT hdr_metadata{};
+    bool hdr_metadata_dirty = false;
     KopawColorMetadata hdr_content_color{};
     bool has_hdr_content_color = false;
 
@@ -274,42 +275,20 @@ struct VulkanScene::Impl {
     void update_hdr_metadata(const KopawColorMetadata& color) {
         if (!merge_frame_hdr_metadata(color, &hdr_content_color)) return;
         has_hdr_content_color = true;
+        hdr_metadata_dirty = true;
+    }
+
+    void apply_hdr_metadata() {
+        hdr_metadata_dirty = false;
         if (!hdr_output || !ext_hdr_metadata || !set_hdr_metadata ||
-            swapchain == VK_NULL_HANDLE ||
-            !(hdr_content_color.hdr.flags &
-              KOPAW_HDR_FLAG_MASTERING_DISPLAY)) {
+            swapchain == VK_NULL_HANDLE) {
             return;
         }
-        VkHdrMetadataEXT metadata{};
-        metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-        metadata.displayPrimaryRed = {
-            hdr_content_color.hdr.display_primaries[0] / 100000.0f,
-            hdr_content_color.hdr.display_primaries[1] / 100000.0f};
-        metadata.displayPrimaryGreen = {
-            hdr_content_color.hdr.display_primaries[2] / 100000.0f,
-            hdr_content_color.hdr.display_primaries[3] / 100000.0f};
-        metadata.displayPrimaryBlue = {
-            hdr_content_color.hdr.display_primaries[4] / 100000.0f,
-            hdr_content_color.hdr.display_primaries[5] / 100000.0f};
-        metadata.whitePoint = {
-            hdr_content_color.hdr.white_point[0] / 100000.0f,
-            hdr_content_color.hdr.white_point[1] / 100000.0f};
-        metadata.maxLuminance = hdr_content_color.hdr.max_luminance / 1000.0f;
-        metadata.minLuminance = hdr_content_color.hdr.min_luminance / 1000.0f;
-        if (hdr_content_color.hdr.flags & KOPAW_HDR_FLAG_CONTENT_LIGHT) {
-            metadata.maxContentLightLevel =
-                static_cast<float>(hdr_content_color.hdr.max_cll);
-            metadata.maxFrameAverageLightLevel =
-                static_cast<float>(hdr_content_color.hdr.max_fall);
-        } else {
-            metadata.maxContentLightLevel = metadata.maxLuminance;
-            metadata.maxFrameAverageLightLevel = metadata.maxLuminance;
-        }
-        if (metadata.maxLuminance <= 0.0f) metadata.maxLuminance = options.display.peak_nits;
-        if (metadata.minLuminance < 0.0f) metadata.minLuminance = 0.0f;
+        const kop::Hdr10Metadata meta = kop::build_hdr10_metadata(
+            has_hdr_content_color ? &hdr_content_color : nullptr,
+            options.display.peak_nits);
+        const VkHdrMetadataEXT metadata = kop::to_vk_hdr_metadata(meta);
         set_hdr_metadata(ctx.device, 1, &swapchain, &metadata);
-        hdr_metadata = metadata;
-        hdr_metadata_valid = true;
     }
 
     VkDescriptorPool dpool = VK_NULL_HANDLE;
@@ -965,7 +944,7 @@ struct VulkanScene::Impl {
         fence_signalled_ = false;
         hdr_content_color = {};
         has_hdr_content_color = false;
-        hdr_metadata_valid = false;
+        hdr_metadata_dirty = false;
         KOP_LOG_WARN(kTag, "HDR10 直出不可用，已原地切换为 SDR（B8G8R8A8）合成目标");
         return true;
     }
@@ -1083,9 +1062,9 @@ struct VulkanScene::Impl {
                    "vkCreateSemaphore(present)", error)) {
             return true;
         }
-        if (hdr_output && hdr_metadata_valid && set_hdr_metadata) {
-            set_hdr_metadata(ctx.device, 1, &swapchain, &hdr_metadata);
-        }
+        // 每次 HDR 交换链（重）建后都提交元数据：已有累积内容时沿用，
+        // 尚未收到带 HDR 元数据的帧时提交 Rec.2020/D65 + peak_nits 默认值。
+        apply_hdr_metadata();
         return false;
     }
 
@@ -1990,6 +1969,7 @@ bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
         vkCmdDraw(s.cmd, 4, 1, 0, 0);
         drawn.push_back(item);
     }
+    if (s.hdr_metadata_dirty) s.apply_hdr_metadata();
     vkCmdEndRenderPass(s.cmd);
     if (vkfail(vkEndCommandBuffer(s.cmd), "vkEndCommandBuffer(composite)", error))
         return false;
