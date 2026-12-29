@@ -113,6 +113,7 @@ struct SeatSession::Impl {
     SeatSessionBackend backend = SeatSessionBackend::None;
     std::string session_id;
     std::string session_path;
+    bool has_control = false;
     SeatSession::StateCallback callback;
     std::map<std::string, DeviceLease> devices;
 
@@ -211,16 +212,30 @@ int session_signal(sd_bus_message* message, void* userdata, sd_bus_error*) {
         unsigned minor = 0;
         const char* type = nullptr;
         if (sd_bus_message_read(message, "uus", &major, &minor, &type) < 0) return 0;
+        int lease_fd = -1;
+        bool found = false;
         for (auto& item : impl->devices) {
             auto& lease = item.second;
             if (lease.major != major || lease.minor != minor) continue;
-            if (lease.fd >= 0) {
-                ::close(lease.fd);
-                lease.fd = -1;
-            }
-            const bool gone = type && std::strcmp(type, "gone") == 0;
-            impl->notify(gone ? SeatSessionState::Revoked : SeatSessionState::Paused,
-                         gone ? "logind revoked DRM device" : "logind paused DRM device");
+            found = true;
+            // Detach the lease fd before notifying the output so teardown can
+            // quiesce page-flips/master while the authorization is still held.
+            lease_fd = lease.fd;
+            lease.fd = -1;
+            break;
+        }
+        if (!found) return 0;
+        const bool gone = type && std::strcmp(type, "gone") == 0;
+        const bool needs_complete = type && std::strcmp(type, "pause") == 0;
+        impl->notify(gone ? SeatSessionState::Revoked : SeatSessionState::Paused,
+                     gone ? "logind revoked DRM device" : "logind paused DRM device");
+        // The state callback synchronously closes output targets, drops the
+        // DRM session and disables modeset. Only after that completes do we
+        // close the seat lease fd and acknowledge PauseDeviceComplete.
+        if (lease_fd >= 0) ::close(lease_fd);
+        if (needs_complete && impl->bus &&
+            impl->backend == SeatSessionBackend::Logind &&
+            !impl->session_path.empty()) {
             sd_bus_error bus_error = SD_BUS_ERROR_NULL;
             const int result = sd_bus_call_method(
                 impl->bus, kLogindService, impl->session_path.c_str(),
@@ -231,7 +246,6 @@ int session_signal(sd_bus_message* message, void* userdata, sd_bus_error*) {
                              bus_error_text(bus_error).c_str());
             }
             sd_bus_error_free(&bus_error);
-            break;
         }
         return 0;
     }
@@ -260,6 +274,42 @@ int session_signal(sd_bus_message* message, void* userdata, sd_bus_error*) {
     return 0;
 }
 
+bool take_logind_control(SeatSession::Impl* impl, std::string* error) {
+    if (!impl || !impl->bus) {
+        set_error(error, "system bus 不可用，无法取得 logind session 控制权");
+        return false;
+    }
+    impl->has_control = false;
+    sd_bus_error bus_error = SD_BUS_ERROR_NULL;
+    const int result = sd_bus_call_method(
+        impl->bus, kLogindService, impl->session_path.c_str(),
+        kLogindSessionInterface, "TakeControl", &bus_error, nullptr, "b", 0);
+    if (result < 0) {
+        set_error(error, "logind TakeControl 失败: " + bus_error_text(bus_error));
+        sd_bus_error_free(&bus_error);
+        return false;
+    }
+    sd_bus_error_free(&bus_error);
+    impl->has_control = true;
+    return true;
+}
+
+void release_logind_control(SeatSession::Impl* impl) {
+    if (!impl || !impl->has_control) return;
+    if (impl->bus && !impl->session_path.empty()) {
+        sd_bus_error bus_error = SD_BUS_ERROR_NULL;
+        const int result = sd_bus_call_method(
+            impl->bus, kLogindService, impl->session_path.c_str(),
+            kLogindSessionInterface, "ReleaseControl", &bus_error, nullptr, "");
+        if (result < 0) {
+            KOP_LOG_WARN("kopms-seat", "logind ReleaseControl 失败: %s",
+                         bus_error_text(bus_error).c_str());
+        }
+        sd_bus_error_free(&bus_error);
+    }
+    impl->has_control = false;
+}
+
 bool start_logind(SeatSession::Impl* impl, std::string* error) {
     if (!check_active_logind_session(impl, error)) return false;
     int result = sd_bus_open_system(&impl->bus);
@@ -279,6 +329,10 @@ bool start_logind(SeatSession::Impl* impl, std::string* error) {
                               impl);
     if (result < 0) {
         set_error(error, "订阅 logind session 信号失败");
+        impl->close_bus();
+        return false;
+    }
+    if (!take_logind_control(impl, error)) {
         impl->close_bus();
         return false;
     }
@@ -367,13 +421,18 @@ void SeatSession::stop() {
     const bool already_stopped =
         impl_->state == SeatSessionState::Stopped &&
         impl_->backend == SeatSessionBackend::None && impl_->devices.empty() &&
-        impl_->session_id.empty() && impl_->session_path.empty();
+        impl_->session_id.empty() && impl_->session_path.empty() &&
+        !impl_->has_control;
     if (already_stopped) return;
     std::vector<std::string> paths;
     paths.reserve(impl_->devices.size());
     for (const auto& item : impl_->devices) paths.push_back(item.first);
     for (const std::string& path : paths) release_device(path, nullptr);
     impl_->close_devices();
+#ifdef KOPMS_HAVE_SYSTEMD
+    if (impl_->has_control) release_logind_control(impl_.get());
+#endif
+    impl_->has_control = false;
     impl_->close_bus();
     impl_->session_id.clear();
     impl_->session_path.clear();

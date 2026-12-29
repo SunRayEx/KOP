@@ -49,14 +49,22 @@ KOPAW 仍是系统的第一优先级。
   atomic page-flip，flip 完成事件后才释放场景帧。
 - `DrmKmsSession` 在自己的 DRM fd 上单独协商 atomic capability；`test_modeset()`、
   `modeset()` 和 `page_flip()` 都要求 session 已取得 master、资源 property 完整且
-  framebuffer 有效。
-- `--direct-drm` 显式启用物理输出启动骨架：通过 systemd-logind `TakeDevice` 接管授权
-  fd，在同一个 fd 上完成资源发现、黑色 dumb bootstrap framebuffer、atomic `TEST_ONLY`
-  和初始 modeset；默认仍使用 nested。没有 logind 的 kiosk/test 环境必须显式加上
-  `--allow-unmanaged-drm`。
-- direct 输出收到 logind pause/revoke 或 DRM udev remove/change 后会撤销当前输出并回退
-  nested；设备重新出现时重新执行 seat 授权和 atomic 校验。`--watch-drm` 可单独打开
-  udev 监听，direct 模式默认打开。
+  framebuffer 有效。`page_flip()` 显式写入填满选中 mode 的 CRTC destination 与按
+  framebuffer 尺寸计算的 16.16 source geometry，不能继承 bootstrap 遗留矩形；direct
+  场景分辨率跟随选中 mode（默认 1280x720 请求在 3200x2000 输出上自动改为 native），
+  pending flip 期间事件循环暂停新的合成/导出。
+- `--direct-drm` 显式启用物理输出启动骨架：通过 systemd-logind 先 `TakeControl(false)`
+  再 `TakeDevice` 接管授权 fd；该 fd 已由 logind 设为 master，`acquire_master()` 用
+  `drmIsMaster()` 识别并避免重复 `drmSetMaster()`（会 `EACCES`）。在同一个 fd 上完成
+  资源发现、黑色 dumb bootstrap framebuffer、atomic `TEST_ONLY` 和初始 modeset；默认
+  仍使用 nested。停止时按 `ReleaseDevice` → `ReleaseControl` 释放；没有 logind 的
+  kiosk/test 环境必须显式加上 `--allow-unmanaged-drm`。
+- logind `PauseDevice` 会先同步暂停输出（有界等待 pending flip、disable atomic 输出、
+  关闭 DRM fd），再关闭 lease fd 并发送 `PauseDeviceComplete`；revoke/force/gone 与
+  DRM udev remove/change 会撤销当前输出并回退 nested，设备重新出现时重新执行 seat
+  授权和 atomic 校验。`--watch-drm` 可单独打开 udev 监听，direct 模式默认打开。
+  本机 active TTY + logind + Intel i915 已验证 SDR 物理 page-flip；内屏 EDID 仅 SDR
+  且无 PQ，HDR10 真机扫描仍待 HDR sink。
 - probe 日志还会报告 atomic property 是否完整；当前机器没有 `/dev/dri` 时只保留
   nested 输出，真实物理直出需要显式接入且不能跳过 seat 生命周期。
 - M3/M4 使用 `platform/frame_bridge.h` 的 `dma_buf_handle`/DMA-BUF/fence/retain/release
@@ -87,7 +95,7 @@ A2B10G10R10 HDR10/PQ 合成目标和 page-flip metadata blob（缺省 Rec.2020/D
 视频元数据）。首个 HDR flip 先做 `TEST_ONLY`（必要时带 `ALLOW_MODESET`），非
 pending 扫描提交失败时原地降级 SDR 目标继续呈现，避免黑屏。条件不足回退 SDR；
 当前直出仅实现 HDR10/PQ 编码，HLG 配置在 sink 支持 PQ 时按 HDR10 输出，否则回退。
-真机物理 HDR page-flip 仍需具备 HDR 显示器且可取得 DRM master 的会话验证。
+真实 active TTY + logind 下的 SDR 物理 page-flip 已验证；HDR10 真机扫描仍需具备 PQ 能力的 sink 验证。
 
 ## DMA-BUF 能力协商与回退
 

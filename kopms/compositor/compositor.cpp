@@ -1481,13 +1481,24 @@ int main(int argc, char** argv) {
                          "直出回退 SDR",
                          connector_hdr.hdr10 ? 1 : 0, connector_hdr.hlg ? 1 : 0);
         }
+        // Direct scanout has one fixed KMS mode: render at the selected mode
+        // resolution so the exported framebuffer matches the plane source.
+        if (scene_display.width != snap.selection.mode.width ||
+            scene_display.height != snap.selection.mode.height) {
+            KOP_LOG_INFO(kTag,
+                         "DRM 直出场景分辨率跟随输出模式：%ux%u（请求 %ux%u）",
+                         snap.selection.mode.width, snap.selection.mode.height,
+                         scene_display.width, scene_display.height);
+        }
+        scene_display.width = snap.selection.mode.width;
+        scene_display.height = snap.selection.mode.height;
         scene_display.hdr = negotiated;
         g_display_config = scene_display;
     }
     kopms::VulkanScene::Options scene_options{};
     scene_options.windowed = scene_window != nullptr;
-    scene_options.width = options.display.width;
-    scene_options.height = options.display.height;
+    scene_options.width = scene_display.width;
+    scene_options.height = scene_display.height;
     scene_options.scale = options.display.scale;
     scene_options.display = scene_display;
     kop::DrmPciIds display_ids;
@@ -1648,14 +1659,23 @@ int main(int argc, char** argv) {
         }
         if (nested_initialized) output.render_frame();
         if (g_scene.inited()) {
-            // M3/M4：BUS 帧 + Wayland dmabuf 的多窗口 GPU 合成。
-            auto layout = compute_scene_layout(scene_options.width,
-                                               scene_options.height);
-            if (!g_scene.render(layout, &scene_error)) {
-                KOP_LOG_WARN(kTag, "场景合成失败：%s", scene_error.c_str());
-            }
-            if (g_scene.direct_mode() && direct_output.active()) {
-                present_scene_to_drm(direct_output);
+            // Direct scanout has only two export targets. While a page-flip
+            // is pending, leave new frames queued in the scene (producer
+            // backpressure) instead of rendering into a target KMS may still
+            // be scanning or exporting.
+            const bool direct_flip_pending =
+                g_scene.direct_mode() && direct_output.active() &&
+                direct_output.page_flip_pending();
+            if (!direct_flip_pending) {
+                // M3/M4：BUS 帧 + Wayland dmabuf 的多窗口 GPU 合成。
+                auto layout = compute_scene_layout(scene_options.width,
+                                                   scene_options.height);
+                const bool rendered = g_scene.render(layout, &scene_error);
+                if (!rendered) {
+                    KOP_LOG_WARN(kTag, "场景合成失败：%s", scene_error.c_str());
+                } else if (g_scene.direct_mode() && direct_output.active()) {
+                    present_scene_to_drm(direct_output);
+                }
             }
         }
     }

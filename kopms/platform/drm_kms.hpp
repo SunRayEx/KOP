@@ -78,6 +78,17 @@ struct DrmKmsSelection {
     DrmKmsMode mode;
 };
 
+struct DrmKmsPlaneGeometry {
+    uint32_t crtc_x = 0;
+    uint32_t crtc_y = 0;
+    uint32_t crtc_width = 0;
+    uint32_t crtc_height = 0;
+    uint64_t src_x = 0;
+    uint64_t src_y = 0;
+    uint64_t src_width = 0;
+    uint64_t src_height = 0;
+};
+
 struct DrmKmsPropertySet {
     uint32_t connector_crtc_id = 0;
     uint32_t crtc_active = 0;
@@ -133,6 +144,16 @@ bool select_output(const DrmKmsSnapshot& snapshot, DrmKmsSelection* selection,
 bool validate_atomic_output(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
                             std::string* error);
 
+// Compute the primary-plane source/destination rectangles for a framebuffer
+// of the given size. The destination fills the selected mode; the 16.16
+// source rectangle matches the framebuffer so a flip cannot silently retain
+// stale plane geometry from a previous (bootstrap or differently sized) frame.
+bool compute_plane_geometry(const DrmKmsSnapshot& snapshot,
+                            uint32_t framebuffer_width,
+                            uint32_t framebuffer_height,
+                            DrmKmsPlaneGeometry* geometry,
+                            std::string* error);
+
 // Default DRM card discovery for hybrid/Mesa systems: the first cardN (numeric
 // order) that exposes KMS and a complete connected output path, or empty if none.
 std::string select_default_drm_device(std::string* error = nullptr);
@@ -176,6 +197,7 @@ public:
                  std::string* error);
     bool disable_output(const DrmKmsSnapshot& snapshot, std::string* error);
     bool page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
+                   uint32_t framebuffer_width, uint32_t framebuffer_height,
                    std::function<void()> completed, std::string* error,
                    const OutputHdrMetadata* hdr = nullptr);
     bool wait_for_page_flip(int timeout_ms, std::string* error);
@@ -186,6 +208,7 @@ public:
     int fd() const noexcept { return fd_; }
     bool is_open() const noexcept { return fd_ >= 0; }
     bool is_master() const noexcept { return master_; }
+    bool page_flip_pending() const noexcept { return page_flip_pending_; }
     bool atomic_enabled() const noexcept { return atomic_enabled_; }
     const std::string& device() const noexcept { return device_; }
 
@@ -196,6 +219,9 @@ private:
     std::string device_;
     int fd_ = -1;
     bool master_ = false;
+    // True only when this session called drmSetMaster() itself. A logind
+    // TakeDevice fd is already master and logind owns its drop on pause/stop.
+    bool owned_master_ = false;
     bool atomic_enabled_ = false;
     bool page_flip_pending_ = false;
     // 首个 HDR10 原子请求先经 TEST_ONLY 验证；通过后后续 flip 直接提交。

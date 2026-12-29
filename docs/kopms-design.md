@@ -166,8 +166,8 @@ page-flip 同步提交 `Colorspace` 与 `HDR_OUTPUT_METADATA`（SDR 帧也会清
   原地重建 `B8G8R8A8` 目标、render pass 与全部输出管线（保留 DSL/sampler、
   pending Item 的描述符和帧释放契约），清空退避计时立即按 SDR 重新呈现，避免
   HDR 扫描被内核拒绝后无限退避黑屏。SDR 或 bootstrap modeset 一律提交
-  `Colorspace=Default` 与 `HDR_OUTPUT_METADATA=0`，消除前一 DRM master（如 KWin
-  HDR 桌面）残留的 HDR 信号。`composite_modifier()`（LINEAR=0 或
+  `Colorspace=Default` 与 `HDR_OUTPUT_METADATA=0`，消除前一 DRM master（如桌面
+  合成器）残留的 HDR 信号。`composite_modifier()`（LINEAR=0 或
   `kDrmFormatModInvalid`）随合成结果传给 `DrmDmabufImportRequest`。
 - 当前直出只有 HDR10/PQ 编码路径，HLG 配置也仅在 sink 声明 PQ 时走 HDR10，否则回退
   SDR。窗口 swapchain 路径仍以 surface 报告的格式/色彩空间能力协商 HDR10。
@@ -300,24 +300,41 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
   可提交的 atomic output。
 - `DrmKmsSession::test_modeset()` 生成 mode blob 并使用 `DRM_MODE_ATOMIC_TEST_ONLY`；
   `modeset()` 使用 `ALLOW_MODESET`，`disable_output()` 先关闭 CRTC/plane 再释放
-  framebuffer。`page_flip()` 更新 primary plane 的 `FB_ID`，每次 flip 同步提交
-  `HDR_OUTPUT_METADATA`（HDR 为 32 字节新 blob，SDR 为 `0`）与 `Colorspace`
-  （按枚举名解析出的 `BT2020_RGB` 或 `Default`），并通过 `drmHandleEvent()` 转发
-  完成回调；HDR 首次提交前先做 `TEST_ONLY`（必要时带 `ALLOW_MODESET`）验证。
-- 所有提交 API 都要求当前 session 已打开、在自己的 fd 上启用 atomic capability 并已
-  显式取得 DRM master。它们只由显式 direct-DRM 启动路径调用，默认 nested compositor
-  不会取得 master；本机未进行真实 page-flip/HDR monitor 验证，仅完成真实 i915
-  资源/属性/EDID 只读探测与离屏 Vulkan 10-bit 合成目标回归。
+  framebuffer。`page_flip()` 除更新 primary plane 的 `FB_ID` 外，还显式提交
+  CRTC/source geometry（destination 填满选中 mode，source 按 framebuffer 尺寸以
+  16.16 表达，`compute_plane_geometry()` 统一校验），避免继承 bootstrap 或不同尺寸
+  帧遗留的 plane 矩形。每次 flip 同步提交 `HDR_OUTPUT_METADATA`（HDR 为 32 字节新
+  blob，SDR 为 `0`）与 `Colorspace`（按枚举名解析出的 `BT2020_RGB` 或 `Default`），
+  并通过 `drmHandleEvent()` 转发完成回调；HDR 首次提交前先做 `TEST_ONLY`（必要时带
+  `ALLOW_MODESET`）验证。
+- 所有提交 API 都只由显式 direct-DRM 启动路径调用，默认 nested compositor 不会取得
+  master。`acquire_master()` 先检测 `drmIsMaster(fd)`：logind `TakeDevice` 返回的 fd
+  已由 logind 设为 master，直接采用且不会再次调用 `drmSetMaster()`（否则因 fd 属于
+  logind 而 `EACCES`），暂停/关闭时也由 logind 释放；只有 unmanaged 路径自行
+  `drmSetMaster()` 并在关闭时 `drmDropMaster()`。本机 Intel i915 内屏
+  （3200x2000@90Hz，active TTY + logind 授权）已验证 SDR atomic modeset、持续
+  page-flip 与事件回收；EDID 仅声明 SDR（无 PQ），HDR10 真机扫描仍待具备 PQ 能力的
+  sink。
 
 ## P3-M2.4 物理直出与会话恢复
 
 - `SeatSession` 优先绑定当前进程的 systemd-logind session，校验 requested seat 和 active
-  状态，并通过 `TakeDevice(major, minor)` 获取授权 DRM fd；`ReleaseDevice` 在停止时释放。
+  状态；在同一个 D-Bus 连接上先 `TakeControl(false)` 再 `TakeDevice(major, minor)` 获取
+  授权 DRM fd。停止时按 `ReleaseDevice` → `ReleaseControl` 顺序释放；`PauseDevice`
+  先同步通知输出撤销/暂停（等待在途 page-flip、disable atomic 输出并关闭 DRM fd），
+  随后才关闭 seat lease fd 并发送 `PauseDeviceComplete`；`gone`/`force` 不发送
+  `PauseDeviceComplete`，`ResumeDevice` 接管新 fd 后恢复。
 - `DrmKmsSession::open_fd()` 接管授权 fd，`DrmKmsGuard::discover_fd()` 在同一个 file
   description 上读取资源和 atomic property，避免重新按路径打开一个未经 seat 授权的节点。
 - `DrmDirectOutput` 是 compositor 的显式直出入口。只有 seat active、DRM/KMS 资源完整、
   atomic property 完整、bootstrap framebuffer 创建成功且 `TEST_ONLY` 通过后才执行 modeset。
   bootstrap buffer 是内部黑色 dumb buffer，不来自 Wayland `wl_shm`，也不承载 KOPAW 帧。
+  `close_drm()` 在撤销/暂停/停止前先等待在途 page-flip（有界 100ms）再 disable 输出并
+  关闭 fd；关闭 fd 同时取消 KMS 引用，避免在 logind 确认暂停后仍扫描旧 framebuffer。
+- direct 模式场景渲染分辨率跟随选中 KMS mode（默认 1280x720 请求在 3200x2000 输出上
+  自动改为 native 尺寸）；事件循环在 page-flip pending 期间暂停新的 render/export，
+  合成失败时不会提交 page-flip；flip 完成事件才调用 `complete_direct_present()` 释放
+  该帧。
 - 默认启动不打开 direct DRM。`--direct-drm`/`KOPMS_DIRECT_DRM=1` 才启用；没有 logind
   session 时必须额外指定 `--allow-unmanaged-drm` 或 `KOPMS_ALLOW_UNMANAGED_DRM=1`，否则
   保持 nested 输出。该退化选项只适用于明确管理的 kiosk/test 环境。
@@ -481,11 +498,12 @@ swapchain 格式不兼容重建（同时修复了旧代码只销毁 `s.pipeline`
 格式需新增 exporter 和能力位后才能直通。CUDA/CUVID 当前不伪造 DMA-BUF 能力，
 原生导出需要 CUDA-EGL/DMA-BUF interop，暂时走 CPU 软拷贝。Wayland
 `linux-dmabuf` bridge 当前公布 RGBA 格式；它没有色彩管理 tail，YUV 原生帧应从
-BUS 入口提交。窗口模式 swapchain 为串行呈现（M4 验证基线）。DRM 直出的物理
-page-flip 与真实 HDR 显示器扫描验证仍未在本机完成：当前 KWin Wayland 会话持有
-`card1` DRM master，`card1-eDP-1` 内屏 EDID 仅声明 SDR（无 PQ），`vkms` 未加载，
-因此 HDR 直出的验证目前限于真实 EDID/属性只读探测、离屏 AB30 像素回读与 SDR
-降级回归。
+BUS 入口提交。窗口模式 swapchain 为串行呈现（M4 验证基线）。DRM 直出已在真实
+active TTY + logind 会话 + Intel i915 `card1-eDP-1` 3200x2000@90Hz 上验证 SDR
+atomic modeset、持续 page-flip/page-flip event、BUS2LAYER 帧提交与干净退出；
+`card1-eDP-1` EDID 仅声明 SDR（无 PQ），因此 HDR10 直出的真机扫描以及 HDR↔SDR
+InfoFrame 切换仍待具备 PQ 能力的 sink 或 vkms，当前 HDR 直出验证限于真实 EDID/
+属性只读探测、离屏 AB30 像素回读与 SDR 降级单元测试。
 
 ## 验证
 
@@ -556,5 +574,5 @@ WAYLAND_DISPLAY=kop-0 ./build/relwithdebinfo/kopms/kopms-test-client 5
 - HDR 输出链路的剩余部分（HDR swapchain、display capabilities、per-window
   EOTF 协商）；当前 PQ/HLG 帧已按内容声明峰值色调映射到 SDR 目标，但不是
   完整 HDR 输出链；
-- DRM 直出合成结果的真机 page-flip 验证（vkms / logind 双显卡 PRIME）；
+- DRM 直出 HDR10 真机扫描验证（需具备 PQ 能力的 sink 或 vkms）与双显卡 PRIME 验证；
 - KOPMS-S/C 的 descriptor 与 release 契约保持为 Vulkan/DRM 的上游边界。

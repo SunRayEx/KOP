@@ -162,6 +162,16 @@ struct DrmDirectOutput::Impl {
     }
 
     void close_drm() {
+        // Quiesce an outstanding page-flip before disabling/closing. A logind
+        // PauseDevice must not be acknowledged while the device is still
+        // scanning our framebuffer, and shutdown should release master cleanly.
+        if (drm.is_open() && drm.page_flip_pending()) {
+            std::string wait_error;
+            if (!drm.wait_for_page_flip(100, &wait_error)) {
+                KOP_LOG_WARN("kopms-drm", "关闭输出前等待 page-flip 完成失败：%s",
+                             wait_error.c_str());
+            }
+        }
         if (drm.is_master() && snapshot.selection.valid) {
             std::string error;
             if (!drm.disable_output(snapshot, &error)) {
@@ -385,6 +395,7 @@ bool DrmDirectOutput::present_dmabuf(const DrmDmabufImportRequest& request,
         if (callback) callback();
     };
     if (!impl_->drm.page_flip(impl_->snapshot, impl_->pending_fb.framebuffer_id,
+                              impl_->pending_fb.width, impl_->pending_fb.height,
                               std::move(on_complete), error, hdr)) {
         impl_->pending_completed = {};
         impl_->pending_fb.reset();

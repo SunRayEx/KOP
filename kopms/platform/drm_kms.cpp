@@ -467,7 +467,7 @@ bool add_atomic_property(drmModeAtomicReqPtr request, uint32_t object_id,
 // 同时提交 connector 的 Colorspace 与 HDR_OUTPUT_METADATA。
 // HDR 模式使用 BT2020_RGB + 32 字节 ST2084 metadata blob；SDR 模式恢复
 // Default 并把 HDR_OUTPUT_METADATA 设为 blob ID 0（内核将其清为 NULL），
-// 避免 HDR→SDR 切换或接管前一 DRM master（如 KWin HDR 桌面）后残留 HDR 信号。
+// 避免 HDR→SDR 切换或接管前一 DRM master（如桌面合成器）后残留 HDR 信号。
 // 创建出的新 blob ID 通过 created_blob 返回，由调用方在 commit 后销毁。
 bool add_connector_hdr_properties(int fd, drmModeAtomicReqPtr request,
                                   uint32_t connector_id,
@@ -518,8 +518,9 @@ bool add_connector_hdr_properties(int fd, drmModeAtomicReqPtr request,
 bool commit_modeset(int fd, const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
                     uint32_t framebuffer_width, uint32_t framebuffer_height,
                     uint32_t flags, std::string* error) {
-    if (framebuffer_width == 0 || framebuffer_height == 0) {
-        if (error) *error = "atomic framebuffer 尺寸无效";
+    DrmKmsPlaneGeometry geometry;
+    if (!compute_plane_geometry(snapshot, framebuffer_width, framebuffer_height,
+                                &geometry, error)) {
         return false;
     }
 
@@ -551,23 +552,21 @@ bool commit_modeset(int fd, const DrmKmsSnapshot& snapshot, uint32_t framebuffer
                  add_atomic_property(request, selection.primary_plane_id,
                                      properties.plane_crtc_id, selection.crtc_id, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_crtc_x, 0, error) &&
+                                     properties.plane_crtc_x, geometry.crtc_x, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_crtc_y, 0, error) &&
+                                     properties.plane_crtc_y, geometry.crtc_y, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_crtc_w, selection.mode.width, error) &&
+                                     properties.plane_crtc_w, geometry.crtc_width, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_crtc_h, selection.mode.height, error) &&
+                                     properties.plane_crtc_h, geometry.crtc_height, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_src_x, 0, error) &&
+                                     properties.plane_src_x, geometry.src_x, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_src_y, 0, error) &&
+                                     properties.plane_src_y, geometry.src_y, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_src_w,
-                                     static_cast<uint64_t>(framebuffer_width) << 16, error) &&
+                                     properties.plane_src_w, geometry.src_width, error) &&
                  add_atomic_property(request, selection.primary_plane_id,
-                                     properties.plane_src_h,
-                                     static_cast<uint64_t>(framebuffer_height) << 16, error);
+                                     properties.plane_src_h, geometry.src_height, error);
     // bootstrap modeset 使用 8-bit SDR dumb buffer：显式清 Colorspace 与
     // 可能由前一 master 遗留的 HDR_OUTPUT_METADATA。
     uint32_t hdr_blob = 0;
@@ -692,6 +691,45 @@ bool validate_atomic_output(const DrmKmsSnapshot& snapshot, uint32_t framebuffer
         if (error) *error = "atomic 输出 mode timing 不完整";
         return false;
     }
+    return true;
+}
+
+bool compute_plane_geometry(const DrmKmsSnapshot& snapshot,
+                            uint32_t framebuffer_width,
+                            uint32_t framebuffer_height,
+                            DrmKmsPlaneGeometry* geometry,
+                            std::string* error) {
+    if (!geometry) {
+        if (error) *error = "plane geometry 输出参数为空";
+        return false;
+    }
+    *geometry = {};
+    if (!snapshot.selection.valid) {
+        if (error) *error = "没有可用于 atomic 输出的资源选择";
+        return false;
+    }
+    const DrmKmsMode& mode = snapshot.selection.mode;
+    if (mode.width == 0 || mode.height == 0) {
+        if (error) *error = "atomic 输出 mode 尺寸无效";
+        return false;
+    }
+    if (framebuffer_width == 0 || framebuffer_height == 0) {
+        if (error) *error = "atomic framebuffer 尺寸无效";
+        return false;
+    }
+    if (framebuffer_width > std::numeric_limits<uint16_t>::max() ||
+        framebuffer_height > std::numeric_limits<uint16_t>::max()) {
+        if (error) *error = "atomic framebuffer 尺寸超出 16.16 源矩形范围";
+        return false;
+    }
+    geometry->crtc_x = 0;
+    geometry->crtc_y = 0;
+    geometry->crtc_width = mode.width;
+    geometry->crtc_height = mode.height;
+    geometry->src_x = 0;
+    geometry->src_y = 0;
+    geometry->src_width = static_cast<uint64_t>(framebuffer_width) << 16;
+    geometry->src_height = static_cast<uint64_t>(framebuffer_height) << 16;
     return true;
 }
 
@@ -836,6 +874,8 @@ bool DrmKmsSession::open_fd(int fd, const std::string& device, std::string* erro
     }
     device_ = device;
     fd_ = fd;
+    master_ = false;
+    owned_master_ = false;
     hdr_commit_validated_ = false;
     hdr_allow_modeset_ = false;
     atomic_enabled_ = drmSetClientCap(fd_, DRM_CLIENT_CAP_ATOMIC, 1) == 0;
@@ -853,11 +893,21 @@ bool DrmKmsSession::acquire_master(std::string* error) {
     if (error) *error = "libdrm 不可用，DRM master 未启用";
     return false;
 #else
+    // logind's TakeDevice fd is already DRM master (logind called SET_MASTER
+    // on its own file description). Calling drmSetMaster again from the
+    // unprivileged client fails with EACCES because the file belongs to
+    // logind; accept the inherited master and let logind drop it on pause.
+    if (drmIsMaster(fd_) == 1) {
+        master_ = true;
+        owned_master_ = false;
+        return true;
+    }
     if (drmSetMaster(fd_) < 0) {
         set_error(error, "取得 DRM master 失败: ");
         return false;
     }
     master_ = true;
+    owned_master_ = true;
     return true;
 #endif
 }
@@ -872,11 +922,12 @@ bool DrmKmsSession::drop_master(std::string* error) {
     if (error) *error = "libdrm 不可用，无法释放 DRM master";
     return false;
 #else
-    if (drmDropMaster(fd_) < 0) {
+    if (owned_master_ && drmDropMaster(fd_) < 0) {
         set_error(error, "释放 DRM master 失败: ");
         return false;
     }
     master_ = false;
+    owned_master_ = false;
     return true;
 #endif
 }
@@ -960,6 +1011,7 @@ bool DrmKmsSession::disable_output(const DrmKmsSnapshot& snapshot, std::string* 
 }
 
 bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuffer_id,
+                              uint32_t framebuffer_width, uint32_t framebuffer_height,
                               std::function<void()> completed, std::string* error,
                               const OutputHdrMetadata* hdr) {
     if (fd_ < 0) {
@@ -979,6 +1031,11 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
         return false;
     }
     if (!validate_atomic_output(snapshot, framebuffer_id, error)) return false;
+    DrmKmsPlaneGeometry geometry;
+    if (!compute_plane_geometry(snapshot, framebuffer_width, framebuffer_height,
+                                &geometry, error)) {
+        return false;
+    }
     if (hdr && snapshot.properties.connector_hdr_output_metadata == 0) {
         if (error) *error = "DRM connector 未暴露 HDR_OUTPUT_METADATA";
         return false;
@@ -986,6 +1043,8 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
 #ifndef KOPMS_HAVE_LIBDRM
     (void)snapshot;
     (void)framebuffer_id;
+    (void)framebuffer_width;
+    (void)framebuffer_height;
     (void)completed;
     (void)hdr;
     return false;
@@ -996,8 +1055,25 @@ bool DrmKmsSession::page_flip(const DrmKmsSnapshot& snapshot, uint32_t framebuff
         if (error) *error = "分配 page-flip atomic request 失败";
         return false;
     }
-    bool valid = add_atomic_property(request, snapshot.selection.primary_plane_id,
-                                     snapshot.properties.plane_fb_id, framebuffer_id, error);
+    bool valid =
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_fb_id, framebuffer_id, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_crtc_x, geometry.crtc_x, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_crtc_y, geometry.crtc_y, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_crtc_w, geometry.crtc_width, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_crtc_h, geometry.crtc_height, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_src_x, geometry.src_x, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_src_y, geometry.src_y, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_src_w, geometry.src_width, error) &&
+        add_atomic_property(request, snapshot.selection.primary_plane_id,
+                            snapshot.properties.plane_src_h, geometry.src_height, error);
     if (valid) {
         // 每次 flip 都同步 Colorspace 与 HDR_OUTPUT_METADATA：SDR 帧也会把
         // HDR metadata 清回 0，防止 HDR→SDR 过渡后显示器仍处于 HDR 模式。
@@ -1133,14 +1209,21 @@ void DrmKmsSession::page_flip_event(int fd, unsigned int frame, unsigned int sec
 void DrmKmsSession::close() {
     if (fd_ < 0) return;
 #ifdef KOPMS_HAVE_LIBDRM
-    if (master_) {
+    // A pending page-flip keeps KMS referencing the current framebuffer, but
+    // closing the DRM file description still releases master and cancels all
+    // outstanding atomic state. Only try an explicit drop when quiescent.
+    if (master_ && !page_flip_pending_) {
         std::string ignored;
-        drop_master(&ignored);
+        if (!drop_master(&ignored) && !ignored.empty()) {
+            KOP_LOG_WARN("kopms-drm", "关闭 DRM session 时未能释放 master：%s",
+                         ignored.c_str());
+        }
     }
 #endif
     ::close(fd_);
     fd_ = -1;
     master_ = false;
+    owned_master_ = false;
     atomic_enabled_ = false;
     page_flip_pending_ = false;
     hdr_commit_validated_ = false;

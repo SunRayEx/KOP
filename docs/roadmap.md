@@ -145,7 +145,7 @@
       `kopms-hdr-metadata`、`kopms-drm-kms-test`、`kopms-drm-buffer-test` 与
       扩展后的 `kopms-vk-nv12-scene` 覆盖 EDID/回退/blob 字节布局/Colorspace 解析/
       10-bit 直出像素回读/原地降级，真实 HDR 显示器上的 page-flip 验证仍待具备
-      条件的设备（本机内屏 EDID 仅 SDR 且 DRM master 被 KWin 持有）
+      PQ 能力的设备（本机内屏 EDID 仅 SDR）
 - [x] Mesa/混合显卡同卡零拷贝与 P010 手动双平面回退：VAAPI render node 的 DRM
   PCI ID 传入播放器 Vulkan 后端优先选择同卡 GPU；KOPMS 自动选中第一个具备
   connected 输出链路的 KMS card 并选择同 PCI ID 的 Vulkan 设备。Intel Iris Xe
@@ -189,9 +189,16 @@
       提交 `vkSetHdrMetadataEXT`，KOPMS 每帧合并全部窗口项后至多提交一次，覆盖
       CLL-only、亮度-only MDCV 与无 side data 帧。Intel ANV 实测 HEVC P010 HDR10
       窗口播放 61 帧 0 丢弃（HDR10 交换链）与 `--hdr on` SDR 内容输出路径
-- [ ] KOPMS DRM 直出的合成结果 page-flip 真机验证（vkms / logind 环境）；
-  已完成 DRM fd 接入 Wayland event loop、pending framebuffer 生命周期隔离、
-  默认 KMS card 扫描、10-bit HDR 合成目标、32 字节 `HDR_OUTPUT_METADATA` blob 与
-  Colorspace 每次 flip 同步、首次 HDR `TEST_ONLY` 与原地 SDR 降级；仍需在具备
-  HDR 显示器且可取得 DRM master 的真实 KMS 环境验证 format/modifier/stride、
-  page-flip event、HDR InfoFrame 实际呈现以及 HDR↔SDR 切换时显示器状态。
+- [x] KOPMS DRM 直出合成结果真机 page-flip 验证（logind + Intel i915）：
+  TTY4 上以真实 active session 通过 `TakeControl`/`TakeDevice` 取得已为 master 的
+  授权 fd，3200x2000@90Hz 内屏完成 atomic modeset、持续 SDR page-flip/page-flip
+  event（625 次/5s 级）、BUS2LAYER 帧链路与干净退出；同时修复默认 1280x720 场景在
+  3200x2000 mode 上 page-flip `ENOSPC`（场景分辨率跟随 mode，且 page-flip 显式提交
+  destination/source plane geometry），关闭/暂停前有界等待 pending flip 后 disable
+  输出并关闭 fd，再确认 `PauseDeviceComplete`。`kopms-drm-kms-test` 覆盖
+  `compute_plane_geometry()` 的 native/scaled/非法尺寸边界。
+- [ ] KOPMS HDR10 直出真机验证（需具备 PQ 能力的 sink 或 vkms）：已完成 DRM fd
+  接入 Wayland event loop、pending framebuffer 生命周期隔离、默认 KMS card 扫描、
+  10-bit HDR 合成目标、32 字节 `HDR_OUTPUT_METADATA` blob 与 Colorspace 每次 flip
+  同步、首次 HDR `TEST_ONLY` 与原地 SDR 降级；仍需验证 HDR format/modifier/stride、
+  HDR InfoFrame 实际呈现以及 HDR↔SDR 切换时显示器状态。

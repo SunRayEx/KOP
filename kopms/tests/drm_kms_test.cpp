@@ -185,8 +185,52 @@ bool run_atomic_validation_tests() {
                 "incomplete mode timing passed validation")) {
         return false;
     }
-    return expect(!kopms::validate_atomic_output(snapshot, 0, &error),
-                  "zero framebuffer id passed validation");
+    if (!expect(!kopms::validate_atomic_output(snapshot, 0, &error),
+                "zero framebuffer id passed validation")) {
+        return false;
+    }
+
+    kopms::DrmKmsPlaneGeometry geometry;
+    if (!expect(kopms::compute_plane_geometry(snapshot, 1920, 1080, &geometry,
+                                              &error),
+                "native-size plane geometry was rejected")) {
+        return false;
+    }
+    if (!expect(geometry.crtc_x == 0 && geometry.crtc_y == 0 &&
+                    geometry.crtc_width == 1920 &&
+                    geometry.crtc_height == 1080 &&
+                    geometry.src_x == 0 && geometry.src_y == 0 &&
+                    geometry.src_width == (uint64_t{1920} << 16) &&
+                    geometry.src_height == (uint64_t{1080} << 16),
+                "native-size plane geometry is incorrect")) {
+        return false;
+    }
+    if (!expect(kopms::compute_plane_geometry(snapshot, 1280, 720, &geometry,
+                                              &error),
+                "scaled plane geometry was rejected")) {
+        return false;
+    }
+    if (!expect(geometry.crtc_width == 1920 && geometry.crtc_height == 1080 &&
+                    geometry.src_width == (uint64_t{1280} << 16) &&
+                    geometry.src_height == (uint64_t{720} << 16),
+                "scaled plane geometry did not bind destination to mode and source to framebuffer")) {
+        return false;
+    }
+    if (!expect(!kopms::compute_plane_geometry(snapshot, 0, 1080, &geometry,
+                                               &error),
+                "zero-width framebuffer geometry was accepted")) {
+        return false;
+    }
+    if (!expect(!kopms::compute_plane_geometry(snapshot, 65536, 1080, &geometry,
+                                               &error),
+                "oversized framebuffer geometry was accepted")) {
+        return false;
+    }
+    kopms::DrmKmsSnapshot no_selection = snapshot;
+    no_selection.selection.valid = false;
+    return expect(!kopms::compute_plane_geometry(no_selection, 1920, 1080,
+                                                 &geometry, &error),
+                  "geometry without output selection was accepted");
 }
 
 }  // namespace
