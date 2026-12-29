@@ -71,6 +71,7 @@ struct RuntimeOptions {
     bool allow_unmanaged_drm = false;
     bool watch_drm = false;
     bool scene_window = false;  // Vulkan 场景用独立 GLFW 窗口呈现（默认离屏）
+    bool direct_smoke = false;  // 验证用：直出激活后提交一次空场景并检查翻转
     kopms::DisplayConfig display{};
     kopms::GpuMode gpu_mode = kopms::GpuMode::Single;
     std::string gpu_mode_diagnostic;
@@ -104,6 +105,7 @@ void print_usage(const char* program) {
                  "  --watch-drm             监听 DRM udev 热插拔并尝试恢复\n"
                  "  --bus-socket NAME       KOPMS-S BUS socket（默认 <wayland>.bus）\n"
                  "  --scene-window          Vulkan 场景经独立窗口呈现（默认离屏）\n"
+                 "  --direct-smoke          直出激活后提交一帧空场景并检查翻转（验证用）\n"
                  "  --resolution WxH        场景输出分辨率\n"
                  "  --scale FACTOR          窗口/场景缩放因子\n"
                  "  --colorspace NAME       srgb/dci-p3/wgc/rec.709/rec.2020/ntsc/display-p3/aces\n"
@@ -165,6 +167,8 @@ bool parse_options(int argc, char** argv, RuntimeOptions* options) {
             }
         } else if (std::strcmp(arg, "--scene-window") == 0) {
             options->scene_window = true;
+        } else if (std::strcmp(arg, "--direct-smoke") == 0) {
+            options->direct_smoke = true;
         } else if (std::strcmp(arg, "--resolution") == 0 ||
                    std::strcmp(arg, "--scale") == 0 ||
                    std::strcmp(arg, "--colorspace") == 0 ||
@@ -1016,16 +1020,30 @@ std::vector<kopms::VulkanScene::LayoutItem> compute_scene_layout(uint32_t out_w,
     return items;
 }
 
-void present_scene_to_drm(kopms::DrmDirectOutput& output) {
+struct DirectPresentState {
+    std::chrono::steady_clock::time_point retry_after{};
+    unsigned failure_count = 0;
+    uint64_t last_serial = 0;
+    bool smoke_submitted = false;
+    bool smoke_completed = false;
+
+    bool backoff_active() const {
+        return std::chrono::steady_clock::now() < retry_after;
+    }
+};
+
+void present_scene_to_drm(kopms::DrmDirectOutput& output,
+                          DirectPresentState& state) {
     if (output.page_flip_pending()) return;
+    // 只有场景实际提交过新合成才导出/翻页；没有新内容时保持当前扫描画面，
+    // 避免空闲状态每轮事件循环重复提交同一个 framebuffer。
+    const uint64_t serial = g_scene.composite_serial();
+    if (serial == 0 || serial == state.last_serial) return;
     // A KMS rejection (notably ENOSPC from an unsupported/scaled plane
     // transaction) must not be retried on every 5 ms event-loop tick. Keep
     // the scene release balanced, then back off until the runtime state or
     // mode changes.
-    static auto retry_after = std::chrono::steady_clock::time_point{};
-    static unsigned failure_count = 0;
-    const auto now = std::chrono::steady_clock::now();
-    if (now < retry_after) return;
+    if (state.backoff_active()) return;
     int fd = -1;
     uint32_t stride = 0;
     uint32_t width = 0;
@@ -1033,6 +1051,7 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
     std::string error;
     // export_composite_dmabuf 先等待合成 fence：KMS 扫描前内容已就绪。
     if (!g_scene.export_composite_dmabuf(&fd, &stride, &width, &height, &error)) {
+        ++state.failure_count;
         KOP_LOG_WARN(kTag, "合成结果导出失败：%s", error.c_str());
         g_scene.complete_direct_present();
         return;
@@ -1056,36 +1075,46 @@ void present_scene_to_drm(kopms::DrmDirectOutput& output) {
                                              g_display_config));
     }
     const bool flipped =
-        output.present_dmabuf(request, [] {
-            failure_count = 0;
-            retry_after = std::chrono::steady_clock::time_point{};
+        output.present_dmabuf(request, [&state] {
+            const bool first_completion = !state.smoke_completed;
+            state.failure_count = 0;
+            state.retry_after = std::chrono::steady_clock::time_point{};
+            state.smoke_completed = true;
+            if (first_completion) {
+                KOP_LOG_INFO(kTag, "DRM 直出首帧 page-flip 完成");
+            }
             g_scene.complete_direct_present();
         }, &flip_error, hdr ? hdr.get() : nullptr);
     ::close(fd);
-    if (!flipped) {
-        ++failure_count;
-        const unsigned backoff_ms =
-            std::min(1000u, 25u << std::min(failure_count - 1, 5u));
-        retry_after = std::chrono::steady_clock::now() +
-                      std::chrono::milliseconds(backoff_ms);
-        KOP_LOG_WARN(kTag, "DRM page-flip 呈现失败（重试退避 %ums）：%s",
-                     backoff_ms, flip_error.c_str());
-        // commit 成功但 event 超时仍保留 pending framebuffer；完成回调
-        // 将在 event 到达后释放场景帧，不能在此重复完成。
-        if (!output.page_flip_pending()) {
-            g_scene.complete_direct_present();
-            // HDR10 合成目标已建出但 KMS 拒绝扫描（如 FB modifier、BT.2020
-            // Colorspace 或 InfoFrame 校验失败）时，原地降级为 SDR 目标，
-            // 下一轮事件循环立即以 SDR 重新呈现，避免无限退避黑屏。
-            if (hdr && g_scene.hdr_output_active()) {
-                std::string downgrade_error;
-                if (g_scene.downgrade_hdr_to_sdr(&downgrade_error)) {
-                    retry_after = std::chrono::steady_clock::time_point{};
-                    failure_count = 0;
-                    KOP_LOG_WARN(kTag,
-                                 "HDR10 直出呈现被内核拒绝，已降级 SDR 继续显示：%s",
-                                 flip_error.c_str());
-                }
+    if (flipped) {
+        state.last_serial = serial;
+        state.smoke_submitted = true;
+        return;
+    }
+    ++state.failure_count;
+    const unsigned backoff_ms =
+        std::min(1000u, 25u << std::min(state.failure_count - 1, 5u));
+    state.retry_after = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(backoff_ms);
+    KOP_LOG_WARN(kTag, "DRM page-flip 呈现失败（重试退避 %ums）：%s",
+                 backoff_ms, flip_error.c_str());
+    // commit 成功但 event 超时仍保留 pending framebuffer；完成回调
+    // 将在 event 到达后释放场景帧，不能在此重复完成。
+    if (!output.page_flip_pending()) {
+        // 保留输入帧并退回 pending，下一轮重新合成；HDR10→SDR 原地
+        // 降级后也据此用 SDR 目标重建同一画面，而不是导出空目标。
+        g_scene.requeue_direct_present();
+        // HDR10 合成目标已建出但 KMS 拒绝扫描（如 FB modifier、BT.2020
+        // Colorspace 或 InfoFrame 校验失败）时，原地降级为 SDR 目标，
+        // 下一轮事件循环立即以 SDR 重新呈现，避免无限退避黑屏。
+        if (hdr && g_scene.hdr_output_active()) {
+            std::string downgrade_error;
+            if (g_scene.downgrade_hdr_to_sdr(&downgrade_error)) {
+                state.retry_after = std::chrono::steady_clock::time_point{};
+                state.failure_count = 0;
+                KOP_LOG_WARN(kTag,
+                             "HDR10 直出呈现被内核拒绝，已降级 SDR 继续显示：%s",
+                             flip_error.c_str());
             }
         }
     }
@@ -1267,7 +1296,30 @@ int main(int argc, char** argv) {
         }
     };
 
+    wl_event_loop* loop = wl_display_get_event_loop(g_display);
+    DirectPresentState direct_present;
     kopms::DrmDirectOutput direct_output;
+    DrmDispatchContext drm_context{&direct_output};
+    wl_event_source* drm_source = nullptr;
+    bool drm_source_dirty = true;
+    auto refresh_drm_source = [&]() {
+        drm_source_dirty = false;
+        if (drm_source) {
+            wl_event_source_remove(drm_source);
+            drm_source = nullptr;
+        }
+        if (direct_output.active() && direct_output.snapshot() &&
+            direct_output.fd() >= 0) {
+            drm_source = wl_event_loop_add_fd(
+                loop, direct_output.fd(), WL_EVENT_READABLE, dispatch_drm_events,
+                &drm_context);
+            if (!drm_source) {
+                KOP_LOG_WARN(kTag, "DRM page-flip fd 无法加入 Wayland event loop");
+            } else {
+                KOP_LOG_INFO(kTag, "DRM page-flip event 已接入 Wayland event loop");
+            }
+        }
+    };
     auto direct_state_changed = [&](kopms::DrmOutputState state,
                                     const std::string& reason) {
         KOP_LOG_INFO(kTag, "DRM 物理输出状态=%s：%s",
@@ -1278,10 +1330,12 @@ int main(int argc, char** argv) {
             g_scene.set_direct_mode(true);
         } else if (state == kopms::DrmOutputState::Paused ||
                    state == kopms::DrmOutputState::Revoked ||
-                   state == kopms::DrmOutputState::Failed) {
+                   state == kopms::DrmOutputState::Failed ||
+                   state == kopms::DrmOutputState::Stopped) {
             enable_nested_output();
             g_scene.set_direct_mode(false);
         }
+        drm_source_dirty = true;
     };
 
     kopms::SeatSession seat_session(options.seat, options.allow_unmanaged_drm);
@@ -1333,8 +1387,6 @@ int main(int argc, char** argv) {
         g_display = nullptr;
         return 1;
     }
-
-    wl_event_loop* loop = wl_display_get_event_loop(g_display);
 
     // P3 输入管线：指针落点解析（最近提交内容的 xdg 主 surface，1:1 内容矩形）
     g_input.init(g_display, loop,
@@ -1388,18 +1440,7 @@ int main(int argc, char** argv) {
                                            static_cast<uint32_t>(interval));
     }
 
-    DrmDispatchContext drm_context{&direct_output};
-    wl_event_source* drm_source = nullptr;
-    if (direct_output.active() && direct_output.snapshot()) {
-        drm_source = wl_event_loop_add_fd(
-            loop, direct_output.fd(), WL_EVENT_READABLE, dispatch_drm_events,
-            &drm_context);
-        if (!drm_source) {
-            KOP_LOG_WARN(kTag, "DRM page-flip fd 无法加入 Wayland event loop");
-        } else {
-            KOP_LOG_INFO(kTag, "DRM page-flip event 已接入 Wayland event loop");
-        }
-    }
+    refresh_drm_source();
 
     kopms::DrmHotplugMonitor hotplug;
     HotplugDispatchContext hotplug_context{&hotplug};
@@ -1415,6 +1456,7 @@ int main(int argc, char** argv) {
                                      kopms::drm_hotplug_action_name(action),
                                      output_error.c_str());
                     }
+                    drm_source_dirty = true;
                 },
                 &hotplug_error)) {
             KOP_LOG_WARN(kTag, "DRM 热插拔监听未启用：%s", hotplug_error.c_str());
@@ -1636,14 +1678,24 @@ int main(int argc, char** argv) {
                  direct_output.active() ? "direct-drm" : "nested");
 
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds);
+    bool direct_smoke_pending =
+        options.direct_smoke && direct_output.active() && g_scene.inited();
+    if (direct_smoke_pending) {
+        KOP_LOG_INFO(kTag, "DRM 直出 smoke：提交一帧空场景并等待 page-flip 完成");
+    }
     std::string input_error;
     while (std::chrono::steady_clock::now() < end &&
            !(nested_initialized && output.should_close())) {
+        if (direct_smoke_pending && (direct_present.smoke_completed ||
+                                     direct_present.failure_count > 0)) {
+            break;
+        }
         wl_display_flush_clients(g_display);
         if (wl_event_loop_dispatch(loop, 5) < 0) {
             KOP_LOG_ERROR(kTag, "Wayland event loop dispatch 失败");
             break;
         }
+        if (drm_source_dirty) refresh_drm_source();
         if (direct_requested && seat_session_started &&
             seat_session.state() != kopms::SeatSessionState::Stopped &&
             !seat_session.dispatch(&input_error)) {
@@ -1653,6 +1705,7 @@ int main(int argc, char** argv) {
             seat_session.stop();
             seat_session_started = false;
         }
+        if (drm_source_dirty) refresh_drm_source();
         if (input.active() && !input.dispatch(&input_error)) {
             KOP_LOG_WARN(kTag, "libinput 停止：%s", input_error.c_str());
             input.stop();
@@ -1663,23 +1716,44 @@ int main(int argc, char** argv) {
             // is pending, leave new frames queued in the scene (producer
             // backpressure) instead of rendering into a target KMS may still
             // be scanning or exporting.
-            const bool direct_flip_pending =
-                g_scene.direct_mode() && direct_output.active() &&
-                direct_output.page_flip_pending();
-            if (!direct_flip_pending) {
+            const bool direct_active =
+                g_scene.direct_mode() && direct_output.active();
+            const bool direct_blocked =
+                direct_active && (direct_output.page_flip_pending() ||
+                                  direct_present.backoff_active());
+            if (!direct_blocked) {
                 // M3/M4：BUS 帧 + Wayland dmabuf 的多窗口 GPU 合成。
                 auto layout = compute_scene_layout(scene_options.width,
                                                    scene_options.height);
-                const bool rendered = g_scene.render(layout, &scene_error);
+                const bool smoke_background =
+                    direct_smoke_pending && !direct_present.smoke_submitted &&
+                    !g_scene.has_pending_items() && layout.empty();
+                bool rendered = false;
+                if (smoke_background) {
+                    // 直出 smoke：无外部客户端时主动合成一帧纯背景，验证
+                    // 导出 DMA-BUF → AddFB2 → atomic page-flip 全链路。
+                    rendered = g_scene.render_background(&scene_error);
+                } else {
+                    rendered = g_scene.render(layout, &scene_error);
+                }
                 if (!rendered) {
                     KOP_LOG_WARN(kTag, "场景合成失败：%s", scene_error.c_str());
                 } else if (g_scene.direct_mode() && direct_output.active()) {
-                    present_scene_to_drm(direct_output);
+                    present_scene_to_drm(direct_output, direct_present);
                 }
             }
         }
     }
 
+    bool direct_smoke_failed = false;
+    if (direct_smoke_pending) {
+        if (direct_present.smoke_completed) {
+            KOP_LOG_INFO(kTag, "DRM 直出 smoke 通过：首帧 page-flip 完成");
+        } else {
+            KOP_LOG_ERROR(kTag, "DRM 直出 smoke 失败：page-flip 未完成");
+            direct_smoke_failed = true;
+        }
+    }
     KOP_LOG_INFO(kTag, "正常退出");
     g_bus_server = nullptr;
     bus_server.stop();
@@ -1698,5 +1772,5 @@ int main(int argc, char** argv) {
     g_display = nullptr;
     g_clients.clear();
     g_surfaces.clear();
-    return 0;
+    return direct_smoke_failed ? 1 : 0;
 }

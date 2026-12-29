@@ -335,6 +335,15 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
   自动改为 native 尺寸）；事件循环在 page-flip pending 期间暂停新的 render/export，
   合成失败时不会提交 page-flip；flip 完成事件才调用 `complete_direct_present()` 释放
   该帧。
+- 直出呈现按 `VulkanScene::composite_serial()` 串行化：只有场景实际提交新合成且无
+  pending flip 时才导出/翻页，空闲不重复提交同一 framebuffer；DRM event source 在
+  启动、seat 状态切换和热插拔恢复后按当前 DRM fd 重新挂接 Wayland event loop，避免
+  lease/fd 更换后丢失 page-flip 事件。非 pending 的呈现失败把已合成窗口项退回 pending
+  并在退避后重绘（HDR10→SDR 原地降级沿用同一路径），同窗口已有更新帧时旧帧按契约触发
+  release。
+- `--direct-smoke` 用于硬件/集成快速验证：直出激活后主动合成一帧纯背景，完整走
+  导出 DMA-BUF → AddFB2 → atomic page-flip → event 路径，首帧完成后正常退出；失败
+  返回非零。无外部客户端时也能单独验证直出首帧链路。
 - 默认启动不打开 direct DRM。`--direct-drm`/`KOPMS_DIRECT_DRM=1` 才启用；没有 logind
   session 时必须额外指定 `--allow-unmanaged-drm` 或 `KOPMS_ALLOW_UNMANAGED_DRM=1`，否则
   保持 nested 输出。该退化选项只适用于明确管理的 kiosk/test 环境。

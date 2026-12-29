@@ -142,6 +142,12 @@ KOPMS_DIRECT_DRM=1 ./build/relwithdebinfo/kopms/kopms-compositor kop-0 15
 ./build/relwithdebinfo/kopms/kopms-compositor --direct-drm --allow-unmanaged-drm kop-0 15
 ```
 
+直出首帧与 page-flip event 链路快速验证（无客户端时主动合成一帧纯背景并等待翻转）：
+
+```bash
+./build/relwithdebinfo/kopms/kopms-compositor --direct-drm --direct-smoke kop-0 5
+```
+
 KOPMS-C 协议探测与 M3/M4 自测：
 
 ```bash

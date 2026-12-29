@@ -297,6 +297,12 @@ bool DrmDirectOutput::handle_seat_state(SeatSessionState state,
         impl_->notify(DrmOutputState::Revoked, reason);
         return true;
     }
+    if (state == SeatSessionState::Stopped) {
+        impl_->close_drm();
+        impl_->notify(DrmOutputState::Stopped,
+                      reason.empty() ? "seat session stopped" : reason);
+        return true;
+    }
     if (state == SeatSessionState::Active && impl_->state != DrmOutputState::Active) {
         if (!activate_output(impl_.get(), true, error)) {
             const std::string failure = error && !error->empty() ? *error

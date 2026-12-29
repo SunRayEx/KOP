@@ -330,6 +330,8 @@ struct VulkanScene::Impl {
     // wait_composite_fence 成功后才置位，导出后清零。
     bool fence_signalled_ = false;
     uint64_t composite_count_ = 0;
+    uint64_t composite_serial_ = 0;
+    bool force_empty_composite_ = false;
     // 最近一次已完成合成的 release fence fd（拥有；take_release_fence dup）
     int last_release_fd = -1;
 
@@ -381,18 +383,22 @@ struct VulkanScene::Impl {
         }
     }
 
-    void fire_releases() {
-        for (Item& item : presented) {
-            if (getenv("KOPMS_RELEASE_DEBUG")) {
-                KOP_LOG_DEBUG("kopms-scene", "fire release frame=%u win=%llu",
-                              item.frame_id,
-                              static_cast<unsigned long long>(item.window_id));
-            }
-            if (owner && owner->release_fn_) {
-                owner->release_fn_(item.window_id, item.session_id, item.frame_id);
-            }
-            destroy_item_resources(&item);
+    void release_item(Item* item) {
+        if (!item) return;
+        if (getenv("KOPMS_RELEASE_DEBUG")) {
+            KOP_LOG_DEBUG("kopms-scene", "fire release frame=%u win=%llu",
+                          item->frame_id,
+                          static_cast<unsigned long long>(item->window_id));
         }
+        if (owner && owner->release_fn_) {
+            owner->release_fn_(item->window_id, item->session_id,
+                               item->frame_id);
+        }
+        destroy_item_resources(item);
+    }
+
+    void fire_releases() {
+        for (Item& item : presented) release_item(&item);
         presented.clear();
     }
 
@@ -1764,6 +1770,10 @@ bool VulkanScene::backpressured(uint64_t window_id) const {
     return impl_ && impl_->pending.find(window_id) != impl_->pending.end();
 }
 
+bool VulkanScene::has_pending_items() const {
+    return impl_ && !impl_->pending.empty();
+}
+
 bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
                          std::string* error) {
     if (!inited_ || !impl_) {
@@ -1785,7 +1795,11 @@ bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
         }
         KOP_LOG_DEBUG("kopms-scene", "render: pending frames = %s", ids.c_str());
     }
-    if (s.pending.empty()) return true;  // 无新内容也无待释放帧
+    const bool force_empty = s.force_empty_composite_;
+    s.force_empty_composite_ = false;
+    if (s.pending.empty() && !force_empty) {
+        return true;  // 无新内容也无待释放帧
+    }
 
     const int64_t started = now_us();
 #ifdef KOPMS_SCENE_WINDOW
@@ -1996,6 +2010,7 @@ bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
     }
     s.fence_in_flight_ = true;
     ++s.composite_count_;
+    ++s.composite_serial_;
 #ifdef KOPMS_SCENE_WINDOW
     if (s.windowed) {
         VkPresentInfoKHR present{};
@@ -2021,6 +2036,17 @@ bool VulkanScene::render(const std::vector<LayoutItem>& layout_items,
     s.stats.composite_us_total += static_cast<uint64_t>(now_us() - started);
     s.stats.presented_frames += drawn.size();
     return true;
+}
+
+bool VulkanScene::render_background(std::string* error) {
+    if (!inited_ || !impl_) {
+        if (error) *error = "scene 未初始化";
+        return false;
+    }
+    impl_->force_empty_composite_ = true;
+    const bool ok = render({}, error);
+    impl_->force_empty_composite_ = false;
+    return ok;
 }
 
 int VulkanScene::take_release_fence() {
@@ -2063,6 +2089,29 @@ void VulkanScene::complete_direct_present() {
     if (!impl_) return;
     // page-flip 完成：上一组合成帧可以释放。
     impl_->fire_releases();
+}
+
+uint64_t VulkanScene::composite_serial() const {
+    return impl_ ? impl_->composite_serial_ : 0;
+}
+
+bool VulkanScene::requeue_direct_present() {
+    if (!inited_ || !impl_ || !direct_mode_) return false;
+    Impl& s = *impl_;
+    bool handled = false;
+    for (Impl::Item& item : s.presented) {
+        handled = true;
+        if (s.pending.find(item.window_id) != s.pending.end()) {
+            // 已有更新的同窗口待合成帧：旧帧不再呈现，但必须按生命周期
+            // 契约触发 release 回调，不能只销毁 Vulkan 资源。
+            s.release_item(&item);
+            continue;
+        }
+        const uint64_t window_id = item.window_id;
+        s.pending.emplace(window_id, std::move(item));
+    }
+    s.presented.clear();
+    return handled;
 }
 
 // 场景公开的 HDR 直出状态与最近帧色彩元数据查询。

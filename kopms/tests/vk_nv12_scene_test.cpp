@@ -1759,9 +1759,75 @@ int main() {
             if (hdr_released != 3) {
                 return fail("release callback broken after SDR downgrade");
             }
+
+            // 直出串行化/失败退回 pending：空 render 不递增 composite_serial；
+            // requeue 保留输入帧且不提前 release，同窗口已有新帧时旧帧必须
+            // 触发 release 回调，最终帧释放数量与提交数量一致。
+            const uint64_t serial_empty = hdr_scene.composite_serial();
+            if (!hdr_scene.render({}, &reason) ||
+                hdr_scene.composite_serial() != serial_empty ||
+                hdr_scene.has_pending_items() ||
+                hdr_scene.requeue_direct_present()) {
+                return fail("empty direct render changed serial or requeued");
+            }
+            kopms::VulkanScene::ImportRequest requeue_req = sdr_after;
+            requeue_req.session_id = 6;
+            requeue_req.frame_id = 6;
+            if (!hdr_scene.submit(6, requeue_req, &reason) ||
+                !hdr_scene.render({{6, 0, {0, 0, kW, kH}, false}}, &reason)) {
+                return fail(("direct render before requeue: " + reason).c_str());
+            }
+            const uint64_t serial_one = hdr_scene.composite_serial();
+            if (serial_one != serial_empty + 1 ||
+                !hdr_scene.render({{6, 0, {0, 0, kW, kH}, false}}, &reason) ||
+                hdr_scene.composite_serial() != serial_one) {
+                return fail("composite_serial did not track actual composites");
+            }
+            if (!hdr_scene.requeue_direct_present() ||
+                !hdr_scene.has_pending_items() || hdr_released != 3) {
+                return fail("requeue did not retain presented frames");
+            }
+            if (!hdr_scene.render({{6, 0, {0, 0, kW, kH}, false}}, &reason) ||
+                hdr_scene.has_pending_items() ||
+                hdr_scene.composite_serial() != serial_one + 1) {
+                return fail("re-render after requeue failed");
+            }
+            requeue_req.frame_id = 7;
+            if (!hdr_scene.submit(6, requeue_req, &reason)) {
+                return fail(("newer frame submit while presented: " +
+                             reason)
+                                .c_str());
+            }
+            if (!hdr_scene.requeue_direct_present() ||
+                !hdr_scene.has_pending_items() || hdr_released != 4) {
+                return fail("requeue did not release superseded presented frame");
+            }
+            if (!hdr_scene.render({{6, 0, {0, 0, kW, kH}, false}}, &reason) ||
+                !hdr_scene.export_composite_dmabuf(&sdr_fd, &sdr_stride,
+                                                   &sdr_w, &sdr_h, &reason)) {
+                return fail(("render/export newer frame after requeue: " +
+                             reason)
+                                .c_str());
+            }
+            ::close(sdr_fd);
+            hdr_scene.complete_direct_present();
+            if (hdr_released != 5 || hdr_scene.has_pending_items()) {
+                return fail("frame lifecycle mismatch after requeue tests");
+            }
+            const uint64_t serial_bg = hdr_scene.composite_serial();
+            if (!hdr_scene.render_background(&reason) ||
+                hdr_scene.composite_serial() != serial_bg + 1 ||
+                !hdr_scene.export_composite_dmabuf(&sdr_fd, &sdr_stride,
+                                                   &sdr_w, &sdr_h, &reason)) {
+                return fail("background composite or export failed");
+            }
+            ::close(sdr_fd);
+            hdr_scene.complete_direct_present();
+
             std::fprintf(stdout,
                          "vk nv12 scene: HDR10 AB30 PQ pixel readback + "
-                         "metadata accumulation + SDR downgrade verified\n");
+                         "metadata accumulation + SDR downgrade + direct "
+                         "serialization/requeue lifecycle verified\n");
         }
         hdr_scene.shutdown();
         hdr_src.destroy(producer.device);

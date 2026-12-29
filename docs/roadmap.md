@@ -196,7 +196,11 @@
   3200x2000 mode 上 page-flip `ENOSPC`（场景分辨率跟随 mode，且 page-flip 显式提交
   destination/source plane geometry），关闭/暂停前有界等待 pending flip 后 disable
   输出并关闭 fd，再确认 `PauseDeviceComplete`。`kopms-drm-kms-test` 覆盖
-  `compute_plane_geometry()` 的 native/scaled/非法尺寸边界。
+  `compute_plane_geometry()` 的 native/scaled/非法尺寸边界。直出呈现按
+  `composite_serial()` 串行化且失败时把窗口项退回 pending；DRM event source 随
+  fd/状态切换重新挂接；`--direct-smoke` 已在真实 i915 直出链路上验证首帧
+  page-flip，BUS2LAYER 多帧直出验证 901 帧交付 0 丢弃；`kopms-vk-nv12-scene-test`
+  覆盖合成串行化、requeue 释放契约和纯背景合成。
 - [ ] KOPMS HDR10 直出真机验证（需具备 PQ 能力的 sink 或 vkms）：已完成 DRM fd
   接入 Wayland event loop、pending framebuffer 生命周期隔离、默认 KMS card 扫描、
   10-bit HDR 合成目标、32 字节 `HDR_OUTPUT_METADATA` blob 与 Colorspace 每次 flip

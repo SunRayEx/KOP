@@ -98,10 +98,15 @@ public:
     // 应以 DROPPED 释放。导入失败同样返回 false（帧被拒收而不是挂死）。
     bool submit(uint64_t window_id, const ImportRequest& request, std::string* error);
     bool backpressured(uint64_t window_id) const;
+    // 是否有等待合成的新帧（pending 非空）。
+    bool has_pending_items() const;
 
     // 合成一帧布局并呈现。windowed 模式走 swapchain present，离屏模式渲染
     // 后等待 render fence；两种模式都在 GPU 完成后触发帧释放回调。
     bool render(const std::vector<LayoutItem>& layout, std::string* error);
+    // 无 pending 帧时也强制合成一帧纯背景（直出链路 smoke 验证用）；
+    // 仍遵循 render/export/complete_direct_present 的序列化与 fence 契约。
+    bool render_background(std::string* error);
     // 取最近一次已完成合成的 release fence（dup 出新 fd），无则 -1。供
     // Wayland explicit-sync 的 fenced_release 使用。
     int take_release_fence();
@@ -132,6 +137,13 @@ public:
                                  uint32_t* height, std::string* error);
     // flip 完成后调用：释放上一组合成窗口的帧。
     void complete_direct_present();
+    // 每次实际提交合成（含直出与窗口模式）递增；pending 为空时 render()
+    // 不递增。直出模式据此避免重复提交同一个 framebuffer。
+    uint64_t composite_serial() const;
+    // 非 pending 的直出提交失败时，将已合成但尚未呈现的窗口项退回 pending，
+    // 保留输入帧等待下一次 render 重新合成（例如 HDR10→SDR 原地降级后
+    // 重建画面）。若同窗口已有更新的 pending 帧，旧帧按契约触发 release。
+    bool requeue_direct_present();
 
     struct Stats {
         uint64_t imported_frames = 0;
