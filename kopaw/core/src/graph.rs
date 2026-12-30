@@ -15,7 +15,7 @@
 use crate::clock::MediaClock;
 use crate::ffi::{self, KopawEventFn, KopawEventType, KopawFrame, KopawNodeVTable, KopawOutput};
 use crate::queue::{release_frame, retain_frame, FrameQueue, RecvResult, SendResult};
-use crate::scheduler::Scheduler;
+use kop_base::scheduler::Scheduler;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::raw::c_void;

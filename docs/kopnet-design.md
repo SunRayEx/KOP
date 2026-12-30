@@ -1,8 +1,11 @@
-# KOPNET 设计：透明远程控制支撑层
+# KOPNET 设计：安全域、边界适配与透明传输
 
-> KOPNET 是 KOP 的远程控制支撑层。目标：**应用层只面对逻辑 Channel，不接触
-> socket、协议或序列化细节**——无论对端在本机、SSH 对端、RTC 会话还是 RDP 通道，
-> KOPAW/KOPMS 的代码路径都完全一样。
+> KOPNET 是 KOP 的安全域、边界路由、兼容适配器与审计层。目标：**应用层只面对逻辑
+> Channel，不接触 socket、协议或序列化细节**——无论对端在本机、SSH 对端、RTC 会话还是
+> RDP 通道，上层代码路径保持统一。本地/可信内部传输收敛为 KOP 基线的一种
+> transport/profile，KOPNET 不再维护第二套内部消息语义；RDP/WebRTC/VNC/SFTP 等外部
+> 标准协议只在受限边界进程中终止，不进入 KOP 核心进程。三系统边界与依赖图见
+> [system-boundaries.md](system-boundaries.md)。
 
 ## 三层模型
 
@@ -30,6 +33,21 @@
 │  · 非阻塞 + poll；fd 透传能力由 supports_fds() 声明        │
 └──────────────────────────────────────────────────────────┘
 ```
+
+### 信任域与本地/外部边界
+
+| 信任域 | 默认范围 | 能力与约束 |
+|---|---|---|
+| `LOCAL` | 同机受保护 IPC（例如受 `SO_PEERCRED`/对端凭据约束的 Unix socket + `SCM_RIGHTS`，或经策略许可的共享内存） | 可传真实主机 FD/共享内存/零拷贝；不是“同机即天然可信”，仍需传输认证/约束与策略 |
+| `TRUSTED` | 经显式认证与策略授权的外部网络对端 | 不得传主机 FD/共享内存句柄/零拷贝；局域网、VPN、公网默认属于外部，只有完成认证授权才进入 |
+| `EXTERNAL` | 标准协议边界适配器会话 | 不得直接访问内部节点或共享内存；协议翻译发生在受限边界进程 |
+
+当前 `kopnet` 隧道提供多路复用/credit/SCM_RIGHTS，但**没有内建身份认证或加密**：
+`unix://` 依赖本机文件系统权限与 peer credentials，TCP 依赖外部安全通道，SSH 由
+`ssh://` 伙伴进程提供传输加密；不能把“能连上端口”当作可信域授权。基线 `channel`
+模型已锁定 `FD_PASS`/`ZERO_COPY` 仅允许 `LOCAL` 域，KOPNET 的本地传输与适配器进程隔离
+将在后续批次收敛到该模型（当前实现差距见第 4 节前文与 roadmap）。当前仓库中的
+BUS2LAYER 与 KOPNET Unix 隧道是基线本地链路的**过渡性兼容实现**。
 
 设计原则与 KOPAW 一致：**有界队列即背压**。应用线程只往
 `channel.send_queue`（有界）里放包，工作线程单线程完成读分帧、
@@ -124,7 +142,10 @@ version 1 不兼容：它将 channel id 编码为 8bit；实现拒绝非当前�
 - 发送侧：帧完整写出（或失败）后必须关闭帧携带的 fd（成功时 fd 已随
   SCM_RIGHTS 移交对端内核，这里关的是本进程引用副本）；停机时滞留
   `pending_writes_` 的帧也由本端回收。
-- 接收侧：收到的 fd 由应用拥有；`NetSourceNode` 当前只回放 CPU 载荷，直接关闭。
+- 接收侧：收到的 fd 由应用拥有；`NetSourceNode` 按帧信封重建 CPU 或 DMA-BUF 帧：
+  CPU 载荷拷贝进 `OwnedFrame` 存储；DMA-BUF 帧把平面 fd/acquire fence fd 贴回帧，
+  由帧最后一次 `release` 经 `OwnedFrame::close_external_fds` 统一关闭；空消息或解析
+  失败时由接收方立即关闭本次到达的全部 fd。
 - `NetSinkNode` 对 DMA-BUF 必须 `dup`：帧 release 会关闭原 fd，而隧道发送是异步的。
 - 传输不支持 fd 透传时，DMA-BUF 零拷贝路径直接丢弃并回收 dup（记 `frames_dropped_`）。
 
@@ -156,8 +177,9 @@ version 1 不兼容：它将 channel id 编码为 8bit；实现拒绝非当前�
   自动重拨/故障转移，逻辑通道号不变——`NetSourceNode` 的 `recv` 自动挂起
   等待重连，`NetSinkNode` 的发送在断开期间按丢帧处理（回压语义显式化）。
   节点内部经 `NetChannel` 接口统一裸会话与重连会话，节点逻辑不感知差别。
-- **输出句柄由应用显式回填**：引擎当前不回调 `bind_output`，应用在
-  `kopaw_graph_add_node` 后必须调用 `node->set_output(kopaw_graph_node_output(g, id, 0))`
+- **输出句柄由宿主显式回填**：Rust 图引擎当前不隐式回调 `bind_output`；插件节点由
+  `PluginLoader` 回填，普通 C++ 节点（包括 `NetSourceNode`）由应用在
+  `kopaw_graph_add_node` 后调用 `node->set_output(kopaw_graph_node_output(g, id, 0))`
   （与 `DemuxerNode::set_outputs` 同一约定）。
 
 ### 帧信封（frame_envelope）
@@ -307,11 +329,24 @@ socket、RTP framing 或重连实现。推荐约定如下：
 RTC/RDP 仍保持未实现状态，待外部 DTLS-SRTP/ICE 栈可用后再增加 adapter，不能在
 SDK 层伪造可靠性或加密能力。
 
+### 当前实现差距（安全边界）
+
+- 标准协议适配器尚未统一隔离在受限独立进程，审计/能力最小化未系统化；外部协议解析
+  不得进入 KOP 核心进程，这是目标架构要求，当前仍需按组件逐个收敛。
+- 隧道无内建身份认证与加密；`ChannelDesc` 的信任域校验目前是基线模型，KOPNET 传输/
+  适配器尚未全部接入该策略，局域网/VPN/公网默认外部尚未在握手层强制。
+- `RemoteSession` 目前覆盖 HELLO/帧提交/控制请求/错误 lane 与重连，但尚未提供输入注入、
+  剪贴板数据通道、远程音频 IO、文件传输、动态分辨率/多显示器；控制面也不得绕过
+  KOPMS WM 单一事实源。
+- `RTP` 适配器不是完整 RTSP/SDP/RTCP/SRTP 栈（无分片重组/RTCP 生成/SRTP 加密）；
+  RTC/RDP 适配器未实现。
+
 ## 后续
 
 - [x] `kopnet/remote/remote_session.{hpp,cpp}`：KOPMS 远程会话（HELLO 协商、
-      帧提交与 Retain/release 回路、控制请求/ack、错误 lane；窗口树/焦点/输入
-      注入走 CONTROL lane，帧走 MEDIA lane，复用 BUS2LAYER 语义）
+      帧提交与 Retain/release 回路、控制请求/ack、错误 lane；窗口树/焦点/剪贴板/
+      ownership 控制请求走 CONTROL lane，帧走 MEDIA lane，复用 BUS2LAYER 语义；
+      输入注入、剪贴板数据、远程音频/文件传输等仍待补齐）
 - [x] `net_source`/`net_sink` 的 DMA-BUF 透传端到端验证：帧信封
       （`frame_envelope.{hpp,cpp}`）携带 pts/宽高/stride/fourcc/modifier/
       色彩元数据与平面 fd，经 unix 传输 SCM_RIGHTS 透传，测试逐平面 mmap 比对

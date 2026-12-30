@@ -2,6 +2,10 @@
 
 KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现的设计与后续演进方向。
 
+> 定位：KOPAW 当前是建立在 KOP 管线基线（`kopbase`）之上的可嵌入实时音视频图引擎，
+> 向 PipeWire 类系统服务演进；服务化 daemon/IPC、多客户端设备与路由、会话/权限尚未完成。
+> KOPAW 不依赖 KOPMS 即可独立运行；KOPMS 也不依赖 KOPAW 服务即可启动和显示。
+
 ## 1. 模型
 
 - **图（Graph）**：节点 + 有向链路。节点实现（C++）经 `KopawNodeDesc` 注册；
@@ -23,10 +27,12 @@ KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现�
   视频 = RGBA8 打包（stride=width×4）；音频 = f32 交错（48kHz/立体声）。
   `pts`/`dts` 统一为微秒。媒体内存由 `uint64_t dma_buf_handle` 标识：CPU 帧
   只保存当前进程的地址别名，DMA-BUF 帧保存本地句柄；EOS 以帧标志在数据面传递
-  （与数据严格有序）。
-- **队列**：每条链路一个有界队列（crossbeam bounded + 停止标志轮询）。
-  发送阻塞 = 天然背压；停止/析构时滞留帧统一归还生产者，**零泄漏**
-  （kopaw-core 单元测试覆盖：自然结束/中途停止/自驱动/未连接丢弃）。
+  （与数据严格有序）。`KopawFrame` 及其媒体语义留在 KOPAW；通用缓冲/节点/通道
+  模型属于 `kopbase`，上层以 `KopBaseBuffer::payload_type` 扩展。
+- **队列**：每条链路一个有界队列，复用基线 `kop_base::queue::BufferQueue<KopawFrame>`
+  （停止标志轮询；KOPAW 通过 `BufferContract` 适配 `KopawFrame` 的 retain/release，
+  保留既有 `FrameQueue` 兼容类型）。发送阻塞 = 天然背压；停止/析构时滞留帧统一归还
+  生产者，**零泄漏**（kopaw-core 单元测试覆盖：自然结束/中途停止/自驱动/未连接丢弃）。
 
 **销毁约束**：宿主必须确保 `kopaw_graph_free` 只调用一次，并在调用前停止其他线程对该图的 API 调用。不要从帧 `retain`/`release`、事件或节点回调中调用 `kopaw_graph_free`；回调应通知宿主在线程外完成销毁。当前延迟销毁机制无法保证外部 API 调用栈上的回调安全退出。
 
@@ -35,7 +41,7 @@ KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现�
 ```
 音频汇聚节点 PortAudio 回调线程
     └─ 按已消费帧数上报媒体位置 → kopaw_graph_clock_set()
-                                     └─ MediaClock（互斥保护 + 单调插值）
+                                     └─ MediaClock = 基线 PipelineClock（互斥保护 + 单调插值）
 视频渲染节点（自驱动）
     └─ 每帧取 target=pts，与 clock.now() 比较
         · 提前 0.8ms 内 sleep 等待（分片 2ms，保持停止响应）
@@ -65,9 +71,10 @@ KOP 的音视频管线子系统，第一优先级。本文记录 MVP 已实现�
 
 **P2 插件与过滤/网络路径**
 - 插件 ABI 位于 `kopaw/abi/include/kopaw_plugin.h`：主/次版本、能力位、结构体大小和
-  必需函数由 `PluginRegistry` 在 `dlopen` 后校验；有输出端口的节点还必须提供
-  `bind_output`，由宿主在 `kopaw_graph_add_node` 后绑定实际句柄；`kopaw/plugins/demo/`
-  提供可实际透传的 demo。
+  必需函数由 `PluginRegistry` 在 `dlopen` 后校验；有输出端口的插件节点还必须提供
+  `bind_output`，由 `PluginLoader` 在 `kopaw_graph_add_node` 后回填实际端口句柄
+  （Rust 图引擎本身不隐式调用 `bind_output`，普通 C++ 节点同样由宿主显式
+  `set_output(s)`）；`kopaw/plugins/demo/` 提供可实际透传的 demo。
 - `VideoFilterNode`/`AudioFilterNode` 将 FFmpeg `AVFilterGraph` 封装为普通 KOPAW 节点，
   player 可重复使用 `--filter video:<链>`/`--filter audio:<链>`。
 - `kopaw-transcode` 支持本地文件与 RTSP/HTTP(S) 输入、lavfi、编码、封装和输出；网络
@@ -365,5 +372,7 @@ CUDA 导出回归：`ctest --test-dir build/relwithdebinfo -R '^kopaw-cuda-expor
 ## 7. 演进路线
 
 见 `docs/roadmap.md`（P2 已完成：多入边/工作窃取调度、VAAPI 与 CUDA 原生 DMA-BUF 导出和
-KOPAW YCbCr 导入；后续集中于色彩元数据/动态降级、swapchain 流水化和
-DRM 直出真机验证）。
+KOPAW YCbCr 导入；色彩元数据/动态降级已落地，SDR DRM/KMS 直出已在真机 i915 上验证；
+KOP Base 第一批模型/队列/时钟与 C ABI 已落地。后续集中于 KOPAW 服务化 daemon/多客户端
+设备路由、通用编码/封装/采集/混音节点、HDR10 PQ sink 真机验证、swapchain 流水化与
+KOPMS WM 单一事实源收敛）。

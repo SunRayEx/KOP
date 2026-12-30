@@ -1,13 +1,18 @@
 # KOP 路线图
 
-## 现状（2026-09）：M0/P1/P2 ✅ + P3-M1/M2.4/M3/M4 ✅
+## 现状（2026-12）：KOP Base 第一批 ✅ + M0/P1/P2 ✅ + P3-M1/M2.4/M3/M4 ✅
 
 - ✅ 仓库骨架：CMake 超构建 + Corrosion + FetchContent 自包含依赖 + CI 友好预设
-- ✅ kopaw-core（Rust）：图/队列/时钟/调度器，单元测试（所有权/停止/EOS/tee/
-  多入边/池调度全覆盖）
-- ✅ C ABI：cbindgen 生成 kopaw_abi.h（v5.2：版本/能力位、Handle 媒体地址、插件输出绑定、
-  引用计数、DMA-BUF 字段、Vulkan external memory 帧类型、send_port 多入边虚表、
-  drm_fourcc 和 sink-done 协议）
+- ✅ **KOP 管线基线 `kopbase`（第一批，ABI 1.0）**：通用缓冲/节点/通道模型与校验、
+  工作窃取调度器（Rust 公共 API，KOPAW 复用）、通用有界缓冲队列、单调插值时钟，
+  cbindgen 生成 `kop_base_abi.h` 与 C++ ABI 回归测试；三系统边界/信任域/依赖图见
+  [system-boundaries.md](system-boundaries.md)
+- ✅ kopaw-core（Rust）：媒体图/有界帧队列/媒体时钟/池调度器，队列/时钟/调度由
+  `kop-base` 兼容包装提供，单元测试（所有权/停止/EOS/tee/多入边/池调度全覆盖）
+- ✅ KOPAW C ABI：cbindgen 生成 kopaw_abi.h（当前 v5.3：在 5.2 的版本/能力位、Handle
+  媒体地址、插件输出绑定、引用计数、DMA-BUF 字段、Vulkan external memory 帧类型、
+  send_port 多入边虚表、drm_fourcc、sink-done 之上新增显式色彩元数据与可选 HDR，
+  能力位 `KOPAW_CAP_COLOR_METADATA`）
 - ✅ C++ 节点：FFmpeg 解复用/解码/重采样，PortAudio 汇聚（主时钟），Vulkan 渲染
 - ✅ kopaw-player：CLI 播放器，A/V 同步，`--kopms-bus` 零拷贝输出到 KOPMS 合成器
 - ✅ KOPMS M1：Wayland/xdg-shell 最小服务端、nested OpenGL、wl_shm 生命周期和测试客户端
@@ -106,6 +111,19 @@
 
 ## 后续
 
+- [ ] **KOP Base 后续批次**：通用图执行运行时、节点生命周期引擎、本地跨进程
+      transport/profile（受保护同机 IPC 与策略约束）、以及 KOPAW 媒体图向基线图模型迁移；
+      当前基线只提供模型/C ABI 与调度、队列、时钟运行时，KOPAW 图引擎仍承担媒体图执行。
+- [ ] **KOPAW 服务化**（PipeWire 类系统服务方向）：常驻 daemon/IPC、多客户端设备与路由、
+      会话/权限、采集源、通用编码/封装节点、音频混音/路由；当前 KOPAW 是可嵌入实时 AV
+      图引擎，尚无完整服务层，且不依赖 KOPMS 运行。
+- [ ] **KOPMS WM 单一事实源**：Wayland/xdg 的窗口/焦点/剪贴板/输出状态唯一裁决；
+      BUS2LAYER/CONTROL、KOPNET remote session、KOPAW 媒体流收敛为 WM 状态机输入或
+      委托提交，去除平行权威状态；补齐 xdg move/resize/popup 与 surface region/transform 语义。
+- [ ] **KOPNET 边界安全收敛**：受限独立进程的标准协议适配器、隧道内建认证/加密策略、
+      外部协议不进入 KOP 核心进程；remote session 补齐输入注入、剪贴板数据、远程音频、
+      文件传输与动态分辨率/多显示器；本地内部传输收敛为基线 transport/profile，
+      不维护第二套内部 Channel 语义。
 - [x] **Frequrnal 系统空间服务交接 v1.0**：通过独立的固定宽度 C ABI、JSON
       合同、`SYS_KOP_INFO` 探针和 `/bin/kopprobe` 建立能力/版本发现；KOP
       侧 `scripts/validate-frequrnal-handoff.py` 校验 ABI 布局、所需 syscall、

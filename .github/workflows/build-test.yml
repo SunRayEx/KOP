@@ -84,9 +84,9 @@ jobs:
             build/CTestTestfile.cmake
           if-no-files-found: ignore
 
-  # 单独的 Rust 引擎检查：KOPAW 的图引擎核心（cargo test）
-  rust-core:
-    name: kopaw-core (cargo)
+  # 单独的 Rust 检查：KOP 管线基线（kopbase）与 KOPAW 图引擎（kopaw-core）
+  rust:
+    name: kopbase + kopaw-core (cargo)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -104,11 +104,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config
 
       - name: Format check
-        run: cargo fmt --manifest-path kopaw/core/Cargo.toml -- --check
+        run: |
+          cargo fmt --manifest-path kopbase/Cargo.toml -- --check
+          cargo fmt --manifest-path kopaw/core/Cargo.toml -- --check
 
       - name: Clippy (best effort)
         continue-on-error: true
-        run: cargo clippy --manifest-path kopaw/core/Cargo.toml --all-targets
+        run: |
+          cargo clippy --manifest-path kopbase/Cargo.toml --all-targets
+          cargo clippy --manifest-path kopaw/core/Cargo.toml --all-targets
 
       - name: Test
-        run: cargo test --manifest-path kopaw/core/Cargo.toml
+        run: |
+          cargo test --manifest-path kopbase/Cargo.toml
+          cargo test --manifest-path kopaw/core/Cargo.toml

@@ -1,0 +1,17 @@
+[package]
+name = "kop-base"
+version = "0.1.0"
+edition = "2021"
+description = "KOP 计算机管线基线：通用调度、缓冲/节点/通道模型（不是 daemon）"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "kop_base"
+# staticlib 供 C++ 系统（KOPMS/KOPNET/测试）链接；rlib 供 KOPAW 等 Rust 上层复用
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# 通用工作窃取调度器（从 kopaw/core 抽出）
+crossbeam-deque = "0.8"
+# 通用有界缓冲队列：阻塞发送即背压，阻塞接收即拉取消费
+crossbeam-channel = "0.5"

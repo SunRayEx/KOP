@@ -11,7 +11,5 @@ name = "kopaw_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-# 有界队列：阻塞发送实现自然背压，阻塞接收实现拉取式消费
-crossbeam-channel = "0.5"
-# 工作窃取原语（P2 池调度器）：本地队列 + 全局注入 + Stealer
-crossbeam-deque = "0.8"
+# KOP 管线基线：通用调度器与缓冲/节点/通道模型（不含音视频语义）
+kop-base = { path = "../../kopbase" }

@@ -3,6 +3,12 @@
 > **状态：P3-M1/M2.4 已完成；M3/M4 零拷贝与 Wayland 融合已落地。**
 > M1 的 nested `wl_shm` 路径只用于协议验证，KOPAW 帧与 dmabuf wl_buffer 走
 > Vulkan GPU 场景，两条路径永不交叉。
+>
+> KOPMS 是通用 Wayland/xdg 桌面合成器：**Wayland/xdg 的 WM 状态（窗口、焦点、剪贴板、
+> 输出）应为唯一事实源**；BUS2LAYER/CONTROL、KOPNET remote session 与 KOPAW 媒体流
+> 只能作为 WM 输入或向 WM 委托提交，不得绕过 WM 维护平行权威状态。KOPMS 不依赖
+> KOPAW 服务即可独立启动，KOPAW 也不依赖 KOPMS；两者仅在同时运行时经基线本地链路
+> （当前过渡为 BUS2LAYER/SCM_RIGHTS）直连数据面。
 
 ## 路线决策
 
@@ -13,15 +19,17 @@
 ## 架构草图
 
 ```
-┌─────────────────────────────────────────────┐
-│ KOPMS（合成器进程）                           │
-│  会话/输入层：libinput + seat/logind 集成      │
-│  协议层：wayland-server + xdg-shell 等核心协议 │
-│  合成核心（后续演进）                           │
-│  M1 nested OpenGL / M2.4 DRM bootstrap 输出     │
-├─────────────────────────────────────────────┤
-│ DRM/KMS（直接渲染） ←→ 现有 Wayland 会话      │
-└─────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ KOPMS 合成器进程                                               │
+│  Wayland 协议层：wayland-server + xdg-shell/wl_shm/seat        │
+│    + linux-dmabuf + explicit-sync（WM 状态唯一事实源）          │
+│  会话/输入层：libinput 保护 + seat/logind 会话与设备授权         │
+│  KOPMS-S/C BUS2LAYER：CONTROL 控制面 + MEDIA 原生帧零拷贝       │
+│  合成核心：Vulkan vk_scene（RGBA/NV12/P010 导入、色彩/HDR 管线） │
+│  输出：nested 窗口 / DRM/KMS atomic modeset + page-flip 直出     │
+├──────────────────────────────────────────────────────────────┤
+│ 系统库：Wayland / Vulkan / DRM / libinput / systemd-logind      │
+└──────────────────────────────────────────────────────────────┘
 ```
 
 ## KOPMS-S/C 与 BUS2LAYER
@@ -72,10 +80,16 @@ KOPAW/GPU producer ── FRAME_SUBMIT ─ MEDIA ───┘
 ```
 
 `CONTROL_COMMAND` 使用有界的结构化 payload，当前支持窗口创建/销毁、父子关系、输入焦点、
-剪贴板所有者和 ownership 状态，并以 `CONTROL_ACK` 返回请求序列、状态码和 generation。
-控制状态在 session 关闭时清理；父级循环、越权操作和带活动子窗口的销毁会返回冲突或权限错误。
-当前仓库只提供 KOP 控制适配边界，不把 libdbus 作为硬运行时依赖；D-Bus 方法到该 payload
-的映射由上层适配器负责。
+剪贴板所有者、ownership 状态和窗口 attach，并以 `CONTROL_ACK` 返回请求序列、状态码和
+generation。控制状态在 session 关闭时清理；父级循环、越权操作和带活动子窗口的销毁会
+返回冲突或权限错误。当前仓库只提供 KOP 控制适配边界，不把 libdbus 作为硬运行时依赖；
+D-Bus 方法到该 payload 的映射由上层适配器负责。
+
+> **事实源约束（现状与目标）**：当前 BUS2LAYER `CONTROL_COMMAND` 与 Wayland/xdg
+> 状态机尚未完全收敛为单一权威窗口状态，属于过渡兼容控制通道；后续控制请求必须进入
+> 同一个 WM 状态机并以其 ACK/generation 为准。不得新增与 Wayland 并行的第二份权威窗口
+> 状态，媒体帧只能提交到由 WM 拥有生命周期的 surface/窗口，不能自行创建、移动、定焦
+> 或改变窗口树。
 
 `FRAME_SUBMIT`/`FRAME_RELEASE` 始终使用 MEDIA lane。两条 lane 共享单调递增的端点序列号、
 HELLO 能力协商和 `SCM_RIGHTS` 传输，但控制 payload 不携带 FD，媒体 payload 只通过 FD 索引
@@ -240,8 +254,10 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
   `kopms-bus-test` 覆盖 lane、控制 ACK、窗口层级冲突和媒体帧 release；
   `kopms-dmabuf-client-test` 用真实 Wayland 客户端进程跨 socket 验证
   dmabuf→场景→release/explicit-sync 全链（双轮、fenced release）。
-- `wl_seat` 的 get_pointer/get_keyboard/get_touch 返回真实资源对象（客户端请求
-  新对象时必须应答，否则 libwayland 直接断开连接）。
+- `wl_seat` 公布 pointer+keyboard 能力：`get_pointer`/`get_keyboard` 返回真实资源对象；
+  未公布 touch 能力时 `get_touch` 按协议返回 `WL_SEAT_ERROR_MISSING_CAPABILITY`
+  协议错误并断开该客户端，不创建空实现资源（空实现会让客户端请求/释放时触发
+  libwayland-server abort；见 `kopms-seat-touch-client` 回归）。
 - **输入事件管线**（`compositor/input_state.cpp`）：nested 输出的 GLFW 真实输入
   （光标/鼠标按键/键盘）与 soak 自驱动共用同一管线，按 wl_pointer/wl_keyboard
   协议投递（enter→motion→button→frame；键盘 keymap（xkbcommon evdev/us）→
@@ -255,11 +271,11 @@ AddFB2 + atomic page-flip，flip 完成事件到达后场景才释放参与合�
 - 真实客户端可达的全部请求必须有处理器（xdg_toplevel 状态类、wl_surface 的
   region/scale/transform、wl_region.add/subtract、wl_pointer.set_cursor、
   xdg_popup/xdg_positioner、各 destroy）：NULL 处理器触发 libwayland
-  `wl_abort`，整个合成器进程终止——见 architecture.md 红线第 8 条。
+  `wl_abort`，整个合成器进程终止——见 architecture.md 关键约定第 10 条。
 - 兼容性实测：`wayland-info`、`kopms-test-client`（232 帧动画）、GTK3 demo
   ——真实第三方应用连接、xdg 握手、ARGB8888 shm 内容连续提交渲染、buffer
-  release 与 frame callback 全链稳定。GL 加速（EGL dmabuf v4 feedback）与
-  keyboard keymap 属后续里程碑。
+  release 与 frame callback 全链稳定。keyboard keymap 已落地并通过输入管线
+  验证；GL 加速（EGL dmabuf v4 feedback）仍属后续里程碑。
 
 ## P3-M2.1 资源发现与防护边界
 

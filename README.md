@@ -1,39 +1,52 @@
 # KOP — Kongar Pipe
 
-整合的音视频管线与显示服务器项目：**一套混编架构同时驱动媒体数据面与桌面合成面**。
+以通用计算机管线基线（`kopbase`）为共同数据面，整合音视频系统、Wayland 桌面合成器与
+安全网络边界：**KOPMS / KOPAW / KOPNET 独立运行，同时运行时通过基线本地链路直连
+节点、端口和缓冲，不要求中心 daemon 或统一 broker**。
 
-- **KOPAW**（Kongar Pipe Audio/Video Wire）— 音视频管线，第一优先级，对标 PipeWire：
-  Rust 图引擎 + C++ 节点（FFmpeg 解复用/解码、Vulkan/OpenGL 渲染、PortAudio 汇聚），
-  支持插件 ABI、网络输入、转码封装、硬件解码回退、**VAAPI 原生 DMA-BUF 导出**与
+- **KOP Base**（`kopbase`）— 通用计算机管线基线（不是 daemon，每个系统进程内嵌运行时）：
+  通用缓冲/节点/通道模型、有界缓冲队列、单调插值时钟、工作窃取调度器与稳定 C ABI。
+- **KOPAW**（Kongar Pipe Audio/Video Wire）— 可嵌入实时音视频图引擎，向 PipeWire 类
+  系统服务演进（daemon/多客户端设备路由服务层尚未完成）：
+  Rust 媒体图引擎 + C++ 节点（FFmpeg 解复用/解码、Vulkan/OpenGL 渲染、PortAudio 汇聚），
+  支持插件 ABI、网络输入、转码封装、硬件解码回退、**VAAPI/CUDA 原生 DMA-BUF 导出**与
   **Vulkan YCbCr 零拷贝渲染**。
-- **KOPMS**（Kongar Pipe Monitor Server）— 显示服务器，Wayland 兼容合成器路线：
+- **KOPMS**（Kongar Pipe Monitor Server）— 通用 Wayland/xdg 桌面合成器（Wayland/xdg
+  WM 状态是窗口/焦点/剪贴板/输出的唯一事实源）：
   wl_compositor/xdg-shell/wl_shm + linux-dmabuf + explicit synchronization，
   **Vulkan GPU 多窗口合成**、BUS2LAYER 原生帧协议（零拷贝/回压/释放契约）、
-  输入事件管线（鼠标/键盘/keymap）、DRM/KMS 直出骨架与防护层。
+  输入事件管线（鼠标/键盘/keymap）、logind + DRM/KMS SDR 物理直出与防护层。
+- **KOPNET**（Kongar Pipe Network）— 安全域、边界路由、标准协议兼容适配器与审计；
+  本地/可信内部传输收敛为基线 transport/profile，外部协议（RDP/WebRTC/SFTP 等）只在
+  受限边界适配器中终止，不进入 KOP 核心进程。已实现隧道/relay/SSH/受限 RTP/重连/
+  remote session/SDK；RTC/RDP 适配器待外部安全栈。
 
 技术栈：C/C++/Rust 按模块混编 · FFmpeg 8 · Vulkan 1.3（OpenGL 编译期可选）· PortAudio ·
 libxkbcommon · CMake + Corrosion。平台：Linux（Wayland/X11 检测）。
-许可证：**GPL-3.0-or-later**（见 [LICENSE](LICENSE)）。
+许可证：**GPL-3.0-or-later**（见 [LICENSE](LICENSE)）。三系统边界与依赖图见
+[docs/system-boundaries.md](docs/system-boundaries.md)。
 
 ```
-┌────────────────────────── KOPAW（数据面） ──────────────────────────┐
-│ demuxer → video_decoder → [filter] → 渲染节点 / KOPMS 零拷贝发布      │
-│         → audio_decoder → PortAudio 汇聚（主时钟）                    │
-│ Rust 图引擎：节点/链路/有界队列/tee 广播/池调度/媒体时钟/性能基线       │
-└───────────────────────────────┬─────────────────────────────────────┘
-                                │ DMA-BUF（Vulkan 导出或 VAAPI 原生）
-                    BUS2LAYER（seqpacket + SCM_RIGHTS，CONTROL/MEDIA 双 lane）
-                                │
-┌───────────────────────────────▼─────────────────────────────────────┐
-│ KOPMS（合成面）：Vulkan GPU 场景 · linux-dmabuf · explicit sync       │
-│ Wayland 兼容（xdg-shell/wl_shm/wl_seat）· 输入事件管线 · DRM 直出骨架 │
+┌────────────── KOP Base（kopbase，各系统进程内嵌运行时） ──────────────┐
+│ 通用缓冲/节点/端口/通道模型 · 有界缓冲队列 · 单调时钟 · 工作窃取调度   │
+│ C ABI 1.0：kop_base_abi.h（缓冲所有权/DMA-BUF/信任域/队列/时钟）       │
 └──────────────────────────────────────────────────────────────────────┘
+        ▲ 本地受保护链路直连（无中心 daemon/broker） ▲
+        │                                             │
+┌───────┴───────────────────┐             ┌───────────┴─────────────────┐
+│ KOPAW（可嵌入 AV 引擎）    │             │ KOPMS（Wayland 合成器）      │
+│ demux→decode→filter→sink  │  DMA-BUF    │ Vulkan 多窗口/linux-dmabuf   │
+│ PortAudio 音频汇聚（主时钟）│────────────▶│ explicit sync/输入/DRM 直出  │
+│ C ABI 5.3                 │ BUS2LAYER   │ Wayland/xdg WM 唯一事实源    │
+└───────────────────────────┘             └──────────────────────────────┘
+             KOPNET：安全域/边界路由/受限协议适配进程（外部协议不进入核心进程）
 ```
 
 ## 功能状态（详见 docs/roadmap.md）
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
+| KOP Base | 通用缓冲/节点/通道模型、有界队列/时钟、工作窃取调度、`kop_base_abi.h` 1.0、C/C++ ABI 测试 | ✅ |
 | M0/P1 | 纵向切片 MVP、帧池化/tee/硬解回退/双渲染后端/letterbox/性能基线 | ✅ |
 | P2 | 插件 ABI、多入边/工作窃取调度、网络输入/转码、lavfi、VAAPI 原生 DMA-BUF/YCbCr 导入 | ✅ |
 | P3-M1/M2 | Wayland 协议骨架、DRM 资源发现/导入防护/atomic/直出恢复 | ✅ |
@@ -41,7 +54,7 @@ libxkbcommon · CMake + Corrosion。平台：Linux（Wayland/X11 检测）。
 | P3-M4 | KOPMS-Wayland 融合（linux-dmabuf、explicit sync、窗口绑定、多窗口 GPU 合成、帧回压） | ✅ |
 | 输入管线 | 鼠标/键盘事件投递（QWERTY evdev + xkbcommon keymap）+ 持久压测 | ✅ |
 | 应用 SDK | KOP_AppSDK_Interface + KOPAW_Test / KOPMS_Test / KOP_Demo | ✅ |
-| 后续 | swapchain 流水化、真机 KMS 直出验证、dmabuf v4 feedback | ⬜ |
+| 后续 | KOP Base 通用图执行/跨进程本地 transport、KOPAW 服务化 daemon/多客户端路由、KOPMS WM 单一事实源收敛、KOPNET RTC/RDP 与受限适配进程、swapchain 流水化、dmabuf v4 feedback、HDR10 直出 PQ sink 真机验证 | ⬜ |
 
 ## 快速开始
 
@@ -144,7 +157,8 @@ WAYLAND_DISPLAY=kop-0 ./build/relwithdebinfo/kopms/kopms-test-client 5
   SDK `FramePublisher` 零拷贝上屏；
 - `--probe-drm` 只读枚举 DRM 资源；`--watch-drm` 监听热插拔；
 - 输入：nested 窗口的真实鼠标/键盘经输入管线投递给 Wayland 客户端
-  （wl_pointer/wl_keyboard，QWERTY evdev + xkbcommon keymap）。
+  （wl_pointer/wl_keyboard，QWERTY evdev + xkbcommon keymap）；未公布 touch 能力时
+  `wl_seat.get_touch` 按协议返回 `MISSING_CAPABILITY` 协议错误，不创建空实现资源。
 
 ## 测试体系
 
@@ -152,16 +166,18 @@ WAYLAND_DISPLAY=kop-0 ./build/relwithdebinfo/kopms/kopms-test-client 5
 # 用户级全流程（推荐入口）
 ./build/relwithdebinfo/apps/KOPAW_Test && ./build/relwithdebinfo/apps/KOPMS_Test
 
-# 引擎级
-cd kopaw/core && cargo test                    # Rust 图引擎 8 项（所有权/停止/EOS/tee）
-ctest --test-dir build/relwithdebinfo --output-on-failure   # 15 项 CTest
+# 引擎/基线级
+cargo test --manifest-path kopbase/Cargo.toml      # KOP Base 28 项（模型/队列/时钟/调度）
+cargo test --manifest-path kopaw/core/Cargo.toml   # KOPAW 图引擎 37 项（所有权/停止/EOS/tee/多入边/池调度）
+ctest --test-dir build/relwithdebinfo --output-on-failure   # 33 项 CTest
 ```
 
-CTest 覆盖：lavfi 节点、插件 ABI（6 种异常 .so）、KOPMS GPU 模式/帧桥/DRM KMS/
-DRM buffer/seat/热插拔/直出输出、BUS2LAYER 协议、**M3/M4 协议异常路径**
-（malformed FD/重复 release/跨 session handle/fence 超时/异常退出/能力门控）、
-**Vulkan DMA-BUF 跨设备像素回环**、**真实 Wayland dmabuf 客户端双轮验证**、
-Wayland 协议 smoke、**输入/输出持久压测**（40 点击/104 键入 100% 投递 + fd 泄漏检查）。
+CTest 覆盖：KOP Base C/C++ ABI（缓冲/节点/通道/队列/时钟）、lavfi 节点、插件 ABI（6 种异常 .so）、
+KOPMS GPU 模式/帧桥/DRM KMS/DRM buffer/seat/热插拔/直出输出、BUS2LAYER 协议、
+**M3/M4 协议异常路径**（malformed FD/重复 release/跨 session handle/fence 超时/异常退出/
+能力门控）、**Vulkan DMA-BUF 跨设备像素回环**、**真实 Wayland dmabuf 客户端双轮验证**、
+Wayland 协议 smoke（含 `seat_get_touch` 缺能力恶意请求不杀合成器）、
+**输入/输出持久压测**（40 点击/104 键入 100% 投递 + fd 泄漏检查）。
 
 零拷贝基准（提交→释放延迟/导入耗时/fence 等待/CPU 占用/回压丢失）：
 
@@ -200,11 +216,15 @@ capabilities, and cross-process DMA-BUF transfer remains FD-based.
 ## 仓库结构
 
 ```
-docs/                 architecture / kopaw-design / kopms-design / roadmap / sdk
+docs/                 architecture / system-boundaries / kopaw-design / kopms-design / kopnet-design / roadmap / sdk
 common/               C++ 公共库（日志/时间/SPSC 环形缓冲/Vulkan 装置）
+kopbase/
+  abi/include/        kop_base_abi.h（cbindgen 生成，勿手改；当前 1.0）
+  src/                Rust 通用缓冲/节点/通道/队列/时钟/调度（不含媒体/Wayland/协议语义）
+  tests/              C ABI 回归测试
 kopaw/
-  abi/include/        kopaw_abi.h（cbindgen 生成，勿手改；当前 5.2）
-  core/               Rust 图引擎（节点/链路/队列/时钟/调度/统计）
+  abi/include/        kopaw_abi.h（cbindgen 生成，勿手改；当前 5.3）
+  core/               Rust 图引擎（媒体节点/链路/统计；复用基线队列/时钟/调度）
   modules/            C++ 节点（FFmpeg 解复用/解码/滤镜、PortAudio、渲染、
                       Vulkan DMA-BUF 导出器、KOPMS 零拷贝 sink）
   plugins/ tools/     demo 插件、kopaw-player、kopaw-transcode
@@ -214,6 +234,7 @@ kopms/
   platform/           DRM/KMS 防护、Vulkan 场景（导入/合成/直出呈现）
   protocol/ bus2layer/  KOPMS-S/C BUS2LAYER（握手/双 lane/释放/控制面）
   clients/ tests/     测试客户端、输入反馈客户端、协议/回环/持久压测
+kopnet/               三层模型：隧道/relay/remote session/适配器/SDK 入口
 sdk/                  KOP_AppSDK_Interface（include/ + src/）
 apps/                 KOPAW_Test / KOPMS_Test / KOP_Demo
 scripts/ cmake/       依赖体检、测试媒体生成、着色器嵌入
@@ -222,12 +243,16 @@ scripts/ cmake/       依赖体检、测试媒体生成、着色器嵌入
 ## 开发契约（红线，详见 docs/architecture.md）
 
 1. **帧所有权**：引用计数 + 独占释放；`send` 返回 OK 即接管，禁止"先释放再返回非 OK"；
-2. **ABI 头只由 cbindgen 生成**（当前 5.2），函数指针类型必须内联书写；
+2. **ABI 头只由 cbindgen 生成**（KOPAW 当前 5.3，KOP Base 当前 1.0），禁止手改，函数指针类型必须内联书写；
 3. `dma_buf_handle` 不跨进程，跨进程一律走 FD 协议层（BUS2LAYER/SCM_RIGHTS）；
 4. 图运行期不改图；EOS 经帧标志在数据面传递；汇聚节点显式 `kopaw_node_sink_done` 记账；
 5. KOPMS 帧路径隔离：KOPAW 帧/dmabuf buffer 走 Vulkan 场景，绝不复用 CPU wl_shm 路径；
    场景只在 present/fence（直出为 page-flip）完成后释放帧；
-6. **Wayland 请求处理器全覆盖**：NULL 处理器会让 libwayland 终止整个合成器进程。
+6. **Wayland 请求处理器全覆盖**：NULL 处理器会让 libwayland 终止整个合成器进程；
+   未公布能力的对象请求必须返回协议 error（如 `wl_seat.get_touch`）；
+7. **KOPMS WM 单一事实源**：BUS2LAYER/远程控制/KOPAW 媒体流不能绕过 WM 维护平行窗口状态；
+8. **基线不依赖上层、信任域不越权**：`kopbase` 不引入媒体/Wayland/外部协议语义；
+   `FD_PASS`/`ZERO_COPY` 仅限本机受保护 `LOCAL` 域，局域网/VPN/公网默认外部。
 
 ## 许可证
 
@@ -258,5 +283,6 @@ KOPAW/KOPMS 为可执行程序与动态节点组合，第三方插件通过稳�
   设置 `Colorspace=BT2020_RGB`（SDR/回退时恢复 `Default` 并以 blob ID 0 清除 HDR
   blob）；首次 HDR flip 先 `TEST_ONLY`，扫描被拒时原地降级 SDR 目标避免黑屏，
   条件不满足时安全回退 SDR。跨厂商零拷贝（解码与消费方不在同一块
-  GPU）、dmabuf v4 feedback 和真机 KMS 直出/HDR monitor 物理呈现验证仍属后续
-  （本机内屏 EDID 仅支持 SDR，且当前会话 DRM master 由桌面 compositor 持有）。
+  GPU）、dmabuf v4 feedback 仍属后续；SDR DRM/KMS 直出已在真机 logind + Intel i915
+  上验证 atomic modeset/page-flip，HDR10 直出真机扫描仍需具备 PQ 能力的 sink
+  （本机内屏 EDID 仅支持 SDR，且当前桌面会话下 DRM master 归属桌面 compositor）。

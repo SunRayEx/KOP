@@ -1,0 +1,41 @@
+# cbindgen 配置：从 Rust 源生成 kopbase/abi/include/kop_base_abi.h
+# 重新生成（在 kopbase 目录执行）：
+#   cbindgen --config cbindgen.toml --crate kop-base --output abi/include/kop_base_abi.h
+language = "C"
+style = "both"
+documentation = true
+
+# 不使用 include_guard：cbindgen 会把 guard 的 #endif 放在 trailer 前，
+# 这里用 header/trailer 手工包裹整个文件。
+autogen_warning = "// 自动生成（cbindgen），勿手改；重新生成命令见 kopbase/cbindgen.toml。"
+header = """
+#ifndef KOP_BASE_ABI_H
+#define KOP_BASE_ABI_H
+"""
+after_includes = """
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct KopBaseClock KopBaseClock;
+typedef struct KopBaseBufferQueue KopBaseBufferQueue;
+"""
+trailer = """
+#ifdef __cplusplus
+}
+#endif
+
+#endif  /* KOP_BASE_ABI_H */
+"""
+
+[parse]
+parse_deps = false
+
+[export]
+include = [
+    "KopBaseAbiInfo", "KopBasePlane", "KopBaseFence", "KopBaseBuffer",
+    "KopBaseOutput", "KopBaseNodeVTable", "KopBaseNodeDesc",
+    "KopBaseChannelDesc", "KopBaseQueueStats",
+]
+# 时钟与队列句柄保持不透明，定义在 Rust 实现内部
+exclude = ["KopBaseClock", "KopBaseBufferQueue"]

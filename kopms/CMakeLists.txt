@@ -216,6 +216,9 @@ target_link_libraries(kopms-test-client PRIVATE wayland-client)
 add_executable(kopms-client clients/kopms_client.cpp)
 target_link_libraries(kopms-client PRIVATE kopms-protocol)
 
+add_executable(kopms-seat-touch-client tests/seat_touch_client.cpp)
+target_link_libraries(kopms-seat-touch-client PRIVATE wayland-client)
+
 # 输入反馈客户端：渲染点击标记/键入字符（GUI 反馈可视化）
 add_executable(kopms-input-client clients/input_client.cpp
     ${KOPMS_PROTO_DIR}/xdg-shell-protocol.c)
@@ -339,7 +342,8 @@ if(BUILD_TESTING)
         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_smoke.sh
                 $<TARGET_FILE:kopms-compositor>
                 $<TARGET_FILE:kopms-test-client>
-                $<TARGET_FILE:kopms-client>)
+                $<TARGET_FILE:kopms-client>
+                $<TARGET_FILE:kopms-seat-touch-client>)
     set_tests_properties(kopms-protocol-smoke PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 15)

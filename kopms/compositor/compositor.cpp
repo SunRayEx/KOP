@@ -914,12 +914,12 @@ void seat_get_keyboard(wl_client* client, wl_resource* resource, uint32_t id) {
     }
 }
 
-void seat_get_touch(wl_client* client, wl_resource* resource, uint32_t id) {
-    wl_resource* touch = wl_resource_create(client, &wl_touch_interface,
-                                            wl_resource_get_version(resource), id);
-    if (touch) {
-        wl_resource_set_implementation(touch, nullptr, nullptr, nullptr);
-    }
+void seat_get_touch(wl_client*, wl_resource* resource, uint32_t) {
+    // 当前 seat 只公布 pointer+keyboard 能力；按 wl_seat 协议对缺失能力的
+    // get_touch 返回 MISSING_CAPABILITY，而不是挂一个无实现的 wl_touch 资源。
+    // 无实现资源在客户端释放/调用请求时会让 libwayland-server abort。
+    wl_resource_post_error(resource, WL_SEAT_ERROR_MISSING_CAPABILITY,
+                           "seat has no touch capability");
 }
 
 void seat_release(wl_client*, wl_resource* resource) { wl_resource_destroy(resource); }

@@ -124,6 +124,8 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavformat libavcodec libavutil libswscale libswresample libavfilter)
 
 add_subdirectory(common)
+# KOP 管线基线：KOPAW/KOPMS/KOPNET 共用的通用管线运行时常量与 C ABI
+add_subdirectory(kopbase)
 add_subdirectory(kopaw)
 
 # 透明网络架构：远程控制支撑层（SSH/RTC/RTP/UDP/RDP 等）

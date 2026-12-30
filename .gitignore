@@ -2,6 +2,7 @@ CMakeLists.txt.user
 
 # 构建目录（含 cargo/corrosion 产物）
 build/
+target/
 CMakeCache.txt
 CMakeFiles
 CMakeScripts

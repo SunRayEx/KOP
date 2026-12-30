@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 3 ]; then
-    echo "usage: protocol_smoke.sh compositor wayland-client kopms-client" >&2
+if [ "$#" -ne 4 ]; then
+    echo "usage: protocol_smoke.sh compositor wayland-client kopms-client seat-touch-client" >&2
     exit 2
 fi
 
@@ -57,6 +57,11 @@ grep -Eq '提交 [1-9][0-9]* 帧' "$client_log"
 env XDG_RUNTIME_DIR="$runtime_dir" \
     "$3" "$runtime_dir/kopms-ci.bus" >>"$client_log" 2>&1
 grep -q 'KOPMS-C handshake complete' "$client_log"
+
+# 未公布 touch 能力时调用 wl_seat.get_touch 只应断开该恶意客户端，
+# 合成器必须继续存活到正常超时退出。
+env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=kopms-ci \
+    "$4" >>"$client_log" 2>&1
 
 wait "$server_pid"
 server_pid=""
